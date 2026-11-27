@@ -197,11 +197,10 @@ bad_bmap:
 
 #ifdef CONFIG_KCOMPRESSD
 /*
- * 0 disables async offload. Non-zero is the FIFO depth in pages.
- * 64 keeps kswapd off the lz4kd path for a short queue without
- * letting compression lag reclaim.
+ * 0 disables async offload (default for stability under heavy memory pressure).
+ * Non-zero is the FIFO depth in pages (runtime tunable via /proc/sys/vm/kcompressd).
  */
-int vm_kcompressd = 64;
+int vm_kcompressd;
 EXPORT_SYMBOL_GPL(vm_kcompressd);
 
 static inline void count_swpout_vm_event(struct page *page);

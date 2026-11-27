@@ -467,7 +467,7 @@ CONFIG_RANDOMIZE_BASE=y
 #
 CONFIG_BUILD_ARM64_DTC=""
 CONFIG_BUILD_ARM64_DTC_FLAGS="-@"
-CONFIG_CMDLINE="stack_depot_disable=on kasan=off nokaslr audit=0 cgroup_disable=net_prio cgroup_no_v1=cpu,cpuset cgroup.memory=nokmem,nosocket noirqdebug mitigations=off iommu.strict=0 iommu.passthrough=1 norandmaps mute_console nodebugmon loglevel=0 initcall_debug=0 pti=off nowatchdog mce=ignore_ce,dont_log_ce nosoftlockup quiet nmi_watchdog=0 tsc=nowatchdog hardened_usercopy=off arm64.nomte arm64.nobti arm64.nopauth"
+CONFIG_CMDLINE="stack_depot_disable=on kasan=off nokaslr audit=0 cgroup_disable=net_prio cgroup.memory=nokmem,nosocket noirqdebug mitigations=off iommu.strict=0 iommu.passthrough=1 mute_console nodebugmon loglevel=0 initcall_debug=0 pti=off nowatchdog mce=ignore_ce,dont_log_ce nosoftlockup quiet nmi_watchdog=0 tsc=nowatchdog hardened_usercopy=off arm64.nomte arm64.nobti arm64.nopauth"
 # CONFIG_CMDLINE_FROM_BOOTLOADER is not set
 CONFIG_CMDLINE_EXTEND=y
 # CONFIG_CMDLINE_FORCE is not set
@@ -535,13 +535,13 @@ CONFIG_CPU_FREQ_GOV_ATTR_SET=y
 CONFIG_CPU_FREQ_GOV_COMMON=y
 CONFIG_CPU_FREQ_STAT=y
 CONFIG_CPU_FREQ_TIMES=y
-CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y
+# CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE is not set
 # CONFIG_CPU_FREQ_DEFAULT_GOV_POWERSAVE is not set
 # CONFIG_CPU_FREQ_DEFAULT_GOV_USERSPACE is not set
 # CONFIG_CPU_FREQ_DEFAULT_GOV_ONDEMAND is not set
 # CONFIG_CPU_FREQ_DEFAULT_GOV_CONSERVATIVE is not set
 # CONFIG_CPU_FREQ_DEFAULT_GOV_INTERACTIVE is not set
-# CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL is not set
+CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
 CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
 CONFIG_CPU_FREQ_GOV_POWERSAVE=y
 CONFIG_CPU_FREQ_GOV_USERSPACE=y
@@ -950,7 +950,7 @@ CONFIG_SPECULATIVE_PAGE_FAULT=y
 CONFIG_WRITEBACK_SWAPCACHE=y
 CONFIG_LRU_BALANCE_BASE_THRASHING=y
 CONFIG_LRU_GEN=y
-# CONFIG_LRU_GEN_ENABLED is not set
+CONFIG_LRU_GEN_ENABLED=y
 # CONFIG_LRU_GEN_STATS is not set
 # end of Memory Management options
 
@@ -1762,8 +1762,7 @@ CONFIG_BLK_DEV=y
 # CONFIG_BLK_DEV_PCIESSD_MTIP32XX is not set
 CONFIG_ZRAM=y
 CONFIG_KCOMPRESSD=y
-CONFIG_ZRAM_SIZE_OVERRIDE_ENABLE=y
-CONFIG_ZRAM_SIZE_OVERRIDE=2
+# CONFIG_ZRAM_SIZE_OVERRIDE_ENABLE is not set
 # CONFIG_ZRAM_DEF_COMP_LZORLE is not set
 # CONFIG_ZRAM_DEF_COMP_ZSTD is not set
 # CONFIG_ZRAM_DEF_COMP_LZ4 is not set
@@ -4318,7 +4317,7 @@ CONFIG_USB_CONFIGFS_F_AUDIO_SRC=y
 # CONFIG_USB_CONFIGFS_F_UAC2 is not set
 CONFIG_USB_CONFIGFS_F_MIDI=y
 CONFIG_USB_CONFIGFS_F_HID=y
-# CONFIG_USB_CONFIGFS_F_UVC is not set
+CONFIG_USB_CONFIGFS_F_UVC=y
 # CONFIG_USB_CONFIGFS_F_PRINTER is not set
 CONFIG_USB_CONFIGFS_F_VSERIAL=m
 CONFIG_SPRD_USB_CONFIGFS_RNDIS=m
@@ -5692,7 +5691,7 @@ CONFIG_F2FS_STAT_FS=y
 CONFIG_F2FS_FS_XATTR=y
 CONFIG_F2FS_FS_POSIX_ACL=y
 CONFIG_F2FS_FS_SECURITY=y
-CONFIG_F2FS_CHECK_FS=y
+# CONFIG_F2FS_CHECK_FS is not set
 # CONFIG_F2FS_FAULT_INJECTION is not set
 CONFIG_F2FS_FS_COMPRESSION=y
 CONFIG_F2FS_FS_LZO=y

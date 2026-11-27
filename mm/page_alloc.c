@@ -345,20 +345,20 @@ compound_page_dtor * const compound_page_dtors[] = {
  * tuned according to the amount of memory in the system.
  */
 int min_free_kbytes = 1024;
-int user_min_free_kbytes = 65536;
+int user_min_free_kbytes = -1;
 int watermark_boost_factor __read_mostly;
 /*
- * 40 = 0.4% of the zone between min and low. Stock 10 wakes kswapd
- * too late on a multi-gigabyte phone, so direct reclaim hits the UI.
+ * 20 = 0.2% of the zone between min and low; aligns with Android's
+ * init.ram.gms.rc and avoids prematurely tripping lmkd low-watermark kills.
  */
-int watermark_scale_factor = 40;
+int watermark_scale_factor = 20;
 
 /*
  * Extra memory for the system to try freeing. Used to temporarily
  * free memory, to make space for new workloads. Anyone can allocate
  * down to the min watermarks controlled by min_free_kbytes above.
  */
-int extra_free_kbytes = 15000;
+int extra_free_kbytes = 0;
 
 static unsigned long nr_kernel_pages __initdata;
 static unsigned long nr_all_pages __initdata;
