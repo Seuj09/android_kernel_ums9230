@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/random.h>
+#include <linux/pulsecore.h>
 #include <linux/major.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
@@ -389,6 +390,10 @@ static void input_handle_event(struct input_dev *dev,
 #ifdef CONFIG_KSU_SUSFS
 	if (unlikely(ksu_input_hook))
 		ksu_handle_input_handle_event(&type, &code, &value);
+#endif
+
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	pulsecore_framepulse_input_event(type, code, value);
 #endif
 
 	if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)

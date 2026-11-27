@@ -50,6 +50,7 @@
 #include <linux/kernel.h>
 #include <linux/sched/clock.h>
 #include <linux/tick.h>
+#include <linux/pulsecore.h>
 
 /*
  * The PULSE value is added to metrics when they grow and the DECAY_SHIFT value
@@ -233,9 +234,17 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 {
 	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, dev->cpu);
 	int latency_req = cpuidle_governor_latency_req(dev->cpu);
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	unsigned int fp_cap = pulsecore_framepulse_idle_latency_cap_us();
+#endif
 	unsigned int duration_us, hits, misses, early_hits;
 	int max_early_idx, prev_max_early_idx, constraint_idx, idx, i;
 	ktime_t delta_tick;
+
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	if (fp_cap && (unsigned int)latency_req > fp_cap)
+		latency_req = (int)fp_cap;
+#endif
 
 	if (dev->last_state_idx >= 0) {
 		teo_update(drv, dev);

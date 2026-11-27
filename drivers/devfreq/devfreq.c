@@ -23,6 +23,8 @@
 #include <linux/list.h>
 #include <linux/printk.h>
 #include <linux/hrtimer.h>
+#include <linux/math64.h>
+#include <linux/pulsecore.h>
 #include <linux/of.h>
 #include "governor.h"
 
@@ -361,6 +363,20 @@ int update_devfreq(struct devfreq *devfreq)
 	 */
 	max_freq = min(devfreq->scaling_max_freq, devfreq->max_freq);
 	min_freq = max(devfreq->scaling_min_freq, devfreq->min_freq);
+
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	{
+		unsigned int fp_pct = pulsecore_framepulse_devfreq_floor_pct();
+
+		if (fp_pct && max_freq > min_freq) {
+			unsigned long fp_freq = min_freq +
+				div_u64((u64)(max_freq - min_freq) * fp_pct, 100);
+
+			if (freq < fp_freq)
+				freq = fp_freq;
+		}
+	}
+#endif
 
 	if (freq < min_freq) {
 		freq = min_freq;

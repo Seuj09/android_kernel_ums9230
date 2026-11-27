@@ -18,6 +18,7 @@
 #include <linux/sched/loadavg.h>
 #include <linux/sched/stat.h>
 #include <linux/math64.h>
+#include <linux/pulsecore.h>
 
 /*
  * Please note when changing the tuning values:
@@ -285,12 +286,20 @@ static int menu_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 {
 	struct menu_device *data = this_cpu_ptr(&menu_devices);
 	int latency_req = cpuidle_governor_latency_req(dev->cpu);
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	unsigned int fp_cap = pulsecore_framepulse_idle_latency_cap_us();
+#endif
 	int i;
 	int idx;
 	unsigned int interactivity_req;
 	unsigned int predicted_us;
 	unsigned long nr_iowaiters;
 	ktime_t delta_next;
+
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	if (fp_cap && (unsigned int)latency_req > fp_cap)
+		latency_req = (int)fp_cap;
+#endif
 
 	if (data->needs_update) {
 		menu_update(drv, dev);

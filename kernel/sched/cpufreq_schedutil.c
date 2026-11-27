@@ -11,6 +11,7 @@
 #include "sched.h"
 
 #include <linux/sched/cpufreq.h>
+#include <linux/pulsecore.h>
 #include <trace/events/power.h>
 #include <trace/hooks/sched.h>
 
@@ -370,7 +371,20 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 	sg_cpu->max = max;
 	sg_cpu->bw_dl = cpu_bw_dl(rq);
 
-	return schedutil_cpu_util(sg_cpu->cpu, util, max, FREQUENCY_UTIL, NULL);
+	util = schedutil_cpu_util(sg_cpu->cpu, util, max, FREQUENCY_UTIL, NULL);
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	if (rq->cfs.h_nr_running > 0) {
+		unsigned int fp_floor = pulsecore_framepulse_util_floor();
+
+		if (fp_floor) {
+			unsigned long floor_util = (max * fp_floor) >> 10;
+
+			if (util < floor_util)
+				util = floor_util;
+		}
+	}
+#endif
+	return util;
 }
 
 /**
