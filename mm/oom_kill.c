@@ -49,6 +49,7 @@
 #include <linux/nmi.h>
 
 #include <asm/tlb.h>
+#include <linux/pulsecore.h>
 #include "internal.h"
 #include "slab.h"
 
@@ -343,7 +344,14 @@ static int oom_evaluate_task(struct task_struct *task, void *arg)
 	}
 
 	points = oom_badness(task, oc->totalpages);
-	if (points == LONG_MIN || points < oc->chosen_points)
+	if (points == LONG_MIN)
+		goto next;
+#ifdef CONFIG_PULSECORE_MEMPULSE
+	/* MemPulse: halve OOM badness for protected foreground tasks. */
+	if (points > 1 && pulsecore_mempulse_task_is_protected(task))
+		points = max(1L, points / 2);
+#endif
+	if (points < oc->chosen_points)
 		goto next;
 
 select:

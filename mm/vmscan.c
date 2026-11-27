@@ -20,6 +20,7 @@
 #include <linux/gfp.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
+#include <linux/pulsecore.h>
 #include <linux/kfifo.h>
 #include <linux/pagemap.h>
 #include <linux/init.h>
@@ -2601,6 +2602,9 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 	if (!current_is_kswapd())
 		swappiness = direct_vm_swappiness;
 #endif
+#ifdef CONFIG_PULSECORE_MEMPULSE
+	swappiness = pulsecore_mempulse_effective_swappiness(swappiness);
+#endif
 
 	prepare_workingset_protection(pgdat, sc);
 
@@ -3033,7 +3037,11 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	if (mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
 		return 0;
 
+#ifdef CONFIG_PULSECORE_MEMPULSE
+	return pulsecore_mempulse_effective_swappiness(mem_cgroup_swappiness(memcg));
+#else
 	return mem_cgroup_swappiness(memcg);
+#endif
 }
 
 static int get_nr_gens(struct lruvec *lruvec, int type)
@@ -4366,6 +4374,11 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	struct mem_cgroup *memcg;
 	bool success = false;
 	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
+
+#ifdef CONFIG_PULSECORE_MEMPULSE
+	min_ttl = msecs_to_jiffies(
+		pulsecore_mempulse_mglru_ttl_ms(jiffies_to_msecs(min_ttl)));
+#endif
 
 	VM_BUG_ON(!current_is_kswapd());
 
