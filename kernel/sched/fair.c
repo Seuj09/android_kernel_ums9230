@@ -24,6 +24,7 @@
  *  Copyright (C) 2021-2024 Masahito Suzuki <firelzrd@gmail.com>
  */
 #include "sched.h"
+#include <linux/pulsecore.h>
 
 #include <trace/events/sched.h>
 #include <trace/hooks/sched.h>
@@ -945,9 +946,27 @@ static void update_curr(struct cfs_rq *cfs_rq)
 		curr->burst_time += delta_exec;
 		update_burst_penalty(curr);
 	}
-	curr->vruntime += max(1ULL, calc_delta_fair(delta_exec, curr));
+	{
+		u64 vdelta = max(1ULL, calc_delta_fair(delta_exec, curr));
+
+#ifdef CONFIG_PULSECORE_MEMSCHED
+		if (entity_is_task(curr))
+			vdelta = pulsecore_memsched_scale_vruntime(
+				task_of(curr), vdelta, curr->burst_time);
+#endif
+		curr->vruntime += vdelta;
+	}
 #else // !CONFIG_SCHED_BORE
-	curr->vruntime += calc_delta_fair(delta_exec, curr);
+	{
+		u64 vdelta = calc_delta_fair(delta_exec, curr);
+
+#ifdef CONFIG_PULSECORE_MEMSCHED
+		if (entity_is_task(curr))
+			vdelta = pulsecore_memsched_scale_vruntime(
+				task_of(curr), vdelta, delta_exec);
+#endif
+		curr->vruntime += vdelta;
+	}
 #endif // CONFIG_SCHED_BORE
 	update_min_vruntime(cfs_rq);
 
@@ -7286,6 +7305,11 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 */
 	if (unlikely(p->policy != SCHED_NORMAL) || !sched_feat(WAKEUP_PREEMPTION))
 		return;
+
+#ifdef CONFIG_PULSECORE_MEMSCHED
+	if (!pulsecore_memsched_allow_preempt(p, curr))
+		return;
+#endif
 
 	find_matching_se(&se, &pse);
 	update_curr(cfs_rq_of(se));

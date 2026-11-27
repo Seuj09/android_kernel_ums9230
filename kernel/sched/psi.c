@@ -140,6 +140,7 @@
 #include <linux/file.h>
 #include <linux/poll.h>
 #include <linux/psi.h>
+#include <linux/pulsecore.h>
 #include "sched.h"
 
 static int psi_bug __read_mostly;
@@ -913,6 +914,10 @@ void psi_memstall_enter(unsigned long *flags)
 	*flags = current->flags & PF_MEMSTALL;
 	if (*flags)
 		return;
+
+#ifdef CONFIG_PULSECORE_MEMSCHED
+	pulsecore_memsched_on_memstall();
+#endif
 	/*
 	 * PF_MEMSTALL setting & accounting needs to be atomic wrt
 	 * changes to the task's scheduling state, otherwise we can
