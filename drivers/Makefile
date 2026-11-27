@@ -188,4 +188,5 @@ obj-$(CONFIG_INTERCONNECT)	+= interconnect/
 obj-$(CONFIG_COUNTER)		+= counter/
 obj-$(CONFIG_TRUSTY)		+= trusty/
 obj-$(CONFIG_ARCH_SPRD)         += unisoc_platform/
+obj-$(CONFIG_PULSECORE)		+= pulsecore/
 obj-$(CONFIG_KSU) += kernelsu/

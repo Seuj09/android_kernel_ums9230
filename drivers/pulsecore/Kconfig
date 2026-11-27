@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0
+# PulseCore - kernel-level Android QoL subsystems
+
+menuconfig PULSECORE
+	bool "PulseCore Android QoL subsystems"
+	default n
+	help
+	  Kernel-level quality-of-life subsystems for Android: thermal-aware
+	  charging (ThermFlow), low-RAM memory + scheduler tuning (MemPulse /
+	  MemSched) and touch-driven frame boosts (FramePulse).
+
+if PULSECORE
+
+config PULSECORE_THERMFLOW
+	bool "ThermFlow: thermal-aware charging"
+	default y
+	help
+	  Smooth thermal current ramp, hardware charge-bypass and a
+	  configurable SOC cap with hysteresis via the power_supply class.
+
+config PULSECORE_MEMPULSE
+	bool "MemPulse: MGLRU/ZRAM/PSI memory tuning"
+	default y
+	help
+	  MGLRU working-set TTL, zstd/lzo-rle ZRAM preference and
+	  foreground-chain LMK protection hooks.
+
+config PULSECORE_MEMSCHED
+	bool "MemSched: low-RAM CFS scheduling aid"
+	depends on PULSECORE_MEMPULSE
+	default y
+	help
+	  RAM-tier aware burst vruntime dampening, kswapd/reclaim discount
+	  and foreground preemption shielding for 2/4/6 GB devices.
+
+config PULSECORE_FRAMEPULSE
+	bool "FramePulse: touch-driven frame boost"
+	default y
+	help
+	  Short CPU and devfreq micro-boosts during touch/scroll windows with
+	  an aggressive idle down-rate limit.
+
+endif # PULSECORE

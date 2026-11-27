@@ -1,0 +1,414 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * ThermFlow: continuous thermal charge-current ramp, SOC cap with true
+ * hysteresis, hardware charge-bypass, and GSI thermal-HAL resilience.
+ *
+ * Intercepts power_supply_set_property() at the core layer so userspace
+ * thermal HALs cannot override kernel-side thermal/SOC safety decisions.
+ */
+#define pr_fmt(fmt) "thermflow: " fmt
+
+#include <linux/module.h>
+#include <linux/power_supply.h>
+#include <linux/atomic.h>
+#include <linux/sysfs.h>
+#include <linux/string.h>
+#include <linux/math64.h>
+#include <linux/preempt.h>
+#include <linux/irqflags.h>
+#include "pulsecore_internal.h"
+
+/* Thermal decision points, in millidegrees C (signed for cold temps). */
+static int temp_ramp_start_mc		= 35000;	/* 35.0 C: begin linear ramp */
+static int temp_throttle_mc		= 41000;	/* 41.0 C: throttle floor */
+static int temp_cutoff_mc		= 45000;	/* 45.0 C: overtemp cutoff */
+static unsigned int hysteresis_mc	= 2000;		/*  2.0 C: recovery margin */
+
+static unsigned int max_current_ua	= 2000000;
+static unsigned int throttle_current_ua	= 1100000;
+static unsigned int bypass_current_ua	= 2000000;	/* USB sys-power limit in bypass */
+static unsigned int cutoff_input_ua	= 500000;	/* minimal USB trickle in cutoff */
+static unsigned int charge_cap_pct	= 80;
+static unsigned int charge_resume_pct	= 76;
+
+static atomic_t tf_enabled		= ATOMIC_INIT(1);
+static atomic_t tf_bypass_req		= ATOMIC_INIT(0);	/* manual immediate bypass */
+static atomic_t tf_charge_cap_en	= ATOMIC_INIT(0);	/* profile/user SOC cap enable */
+static atomic_t tf_hw_bypass_en		= ATOMIC_INIT(0);	/* profile bypass-at-cap enable */
+static atomic_t tf_gsi_resilient	= ATOMIC_INIT(1);
+
+/* Live telemetry (read via sysfs). */
+static atomic_t tf_state_temp_mc	= ATOMIC_INIT(25000);
+static atomic_t tf_state_soc		= ATOMIC_INIT(50);
+static atomic_t tf_state_current	= ATOMIC_INIT(0);
+static atomic_t tf_state_active		= ATOMIC_INIT(0);
+static atomic64_t tf_clamped_writes	= ATOMIC64_INIT(0);
+static atomic_t tf_lookup_depth		= ATOMIC_INIT(0);
+
+enum tf_state {
+	TF_STATE_CHARGE = 0,	/* full max_current_ua */
+	TF_STATE_RAMP,		/* linear ramp max -> throttle */
+	TF_STATE_THROTTLE,	/* throttle floor */
+	TF_STATE_CAP_HOLD,	/* SOC cap hysteresis hold (0 uA battery) */
+	TF_STATE_BYPASS,	/* hardware charge-bypass (0 uA batt, USB powers sys) */
+	TF_STATE_CUTOFF,	/* overtemp cutoff with thermal hysteresis */
+	TF_STATE_MAX,
+};
+
+static const char * const tf_state_names[TF_STATE_MAX] = {
+	"charge", "ramp", "throttle", "cap_hold", "bypass", "cutoff",
+};
+
+static void tf_apply_profile(const struct pc_profile_data *cfg)
+{
+	WRITE_ONCE(max_current_ua, cfg->tf_max_current_ua);
+	WRITE_ONCE(throttle_current_ua, cfg->tf_throttle_current_ua);
+	WRITE_ONCE(bypass_current_ua, cfg->tf_bypass_current_ua);
+	atomic_set(&tf_charge_cap_en, cfg->tf_charge_cap ? 1 : 0);
+	atomic_set(&tf_hw_bypass_en, cfg->tf_hw_bypass ? 1 : 0);
+}
+
+/*
+ * Query battery temperature (decidegC) and SOC (%) safely.
+ * Charger power_supply devices (e.g. sc2721-charger, sgm41512, usb) usually
+ * do not expose TEMP or CAPACITY; those live on "battery" or "sc27xx-fgu".
+ */
+static bool tf_read_battery_metrics(struct power_supply *psy,
+				    int *temp_decidegc, unsigned int *soc_pct)
+{
+	union power_supply_propval t = { .intval = 250 };
+	union power_supply_propval c = { .intval = 50 };
+	bool got_temp = false, got_soc = false;
+
+	if (psy && psy->desc && psy->desc->get_property) {
+		if (!psy->desc->get_property(psy, POWER_SUPPLY_PROP_TEMP, &t))
+			got_temp = true;
+		if (!psy->desc->get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &c))
+			got_soc = true;
+	}
+
+	if ((!got_temp || !got_soc) && !in_atomic() && !irqs_disabled()) {
+		if (atomic_inc_return(&tf_lookup_depth) == 1) {
+			static const char * const sources[] = {
+				"battery", "sc27xx-fgu", "bms",
+			};
+			int i;
+
+			for (i = 0; i < ARRAY_SIZE(sources) && (!got_temp || !got_soc); i++) {
+				struct power_supply *src;
+
+				if (psy && psy->desc && psy->desc->name &&
+				    !strcmp(psy->desc->name, sources[i]))
+					continue;
+
+				src = power_supply_get_by_name(sources[i]);
+				if (!src)
+					continue;
+				if (!got_temp &&
+				    !power_supply_get_property(src, POWER_SUPPLY_PROP_TEMP, &t))
+					got_temp = true;
+				if (!got_soc &&
+				    !power_supply_get_property(src, POWER_SUPPLY_PROP_CAPACITY, &c))
+					got_soc = true;
+				power_supply_put(src);
+			}
+		}
+		atomic_dec(&tf_lookup_depth);
+	}
+
+	*temp_decidegc = got_temp ? t.intval :
+		(atomic_read(&tf_state_temp_mc) / 100);
+	*soc_pct = got_soc ? (unsigned int)clamp(c.intval, 0, 100) :
+		(unsigned int)clamp(atomic_read(&tf_state_soc), 0, 100);
+	return got_temp || got_soc;
+}
+
+/*
+ * Compute ThermFlow state and target charge-current limit (uA).
+ * Implements both thermal hysteresis and SOC cap hysteresis properly.
+ */
+static int tf_evaluate(int battery_temp_decidegc, unsigned int battery_soc_pct,
+		       enum tf_state *out_state)
+{
+	int temp_mc = pulsecore_decidegc_to_mc(battery_temp_decidegc);
+	int start_mc = READ_ONCE(temp_ramp_start_mc);
+	int throttle_mc = READ_ONCE(temp_throttle_mc);
+	int cutoff_mc = READ_ONCE(temp_cutoff_mc);
+	int hyst_mc = (int)READ_ONCE(hysteresis_mc);
+	unsigned int max_ua = READ_ONCE(max_current_ua);
+	unsigned int floor_ua = READ_ONCE(throttle_current_ua);
+	unsigned int cap_pct = READ_ONCE(charge_cap_pct);
+	unsigned int resume_pct = READ_ONCE(charge_resume_pct);
+	bool cap_enabled = atomic_read(&tf_charge_cap_en) && cap_pct < 100;
+	bool manual_bypass = atomic_read(&tf_bypass_req) != 0;
+	bool profile_bypass = atomic_read(&tf_hw_bypass_en) != 0;
+	int prev_state = atomic_read(&tf_state_active);
+	enum tf_state state;
+	unsigned int limit_ua;
+
+	atomic_set(&tf_state_temp_mc, temp_mc);
+	atomic_set(&tf_state_soc, (int)battery_soc_pct);
+
+	if (resume_pct >= cap_pct && cap_pct > 0)
+		resume_pct = cap_pct - 1;
+	if (floor_ua > max_ua)
+		floor_ua = max_ua;
+
+	/* 1. Overtemp cutoff with thermal hysteresis (highest safety priority). */
+	if (temp_mc >= cutoff_mc ||
+	    (prev_state == TF_STATE_CUTOFF && temp_mc > cutoff_mc - hyst_mc)) {
+		state = TF_STATE_CUTOFF;
+		limit_ua = 0;
+		goto out;
+	}
+
+	/* 2. Hardware charge bypass (immediate if requested, or at SOC cap). */
+	if (manual_bypass ||
+	    (profile_bypass &&
+	     (battery_soc_pct >= cap_pct ||
+	      (prev_state == TF_STATE_BYPASS && battery_soc_pct > resume_pct)))) {
+		state = TF_STATE_BYPASS;
+		limit_ua = 0;
+		goto out;
+	}
+
+	/* 3. SOC cap with true hysteresis band [resume_pct, cap_pct]. */
+	if (cap_enabled &&
+	    (battery_soc_pct >= cap_pct ||
+	     (prev_state == TF_STATE_CAP_HOLD && battery_soc_pct > resume_pct))) {
+		state = TF_STATE_CAP_HOLD;
+		limit_ua = 0;
+		goto out;
+	}
+
+	/* 4. Continuous linear thermal ramp -> throttle floor (with hysteresis). */
+	if (temp_mc >= throttle_mc ||
+	    (prev_state == TF_STATE_THROTTLE &&
+	     temp_mc > throttle_mc - (hyst_mc / 2))) {
+		state = TF_STATE_THROTTLE;
+		limit_ua = floor_ua;
+	} else if (temp_mc >= start_mc && throttle_mc > start_mc) {
+		u64 span = (u64)(throttle_mc - start_mc);
+		u64 into = (u64)(temp_mc - start_mc);
+		u64 range = (u64)(max_ua - floor_ua);
+		u64 drop = div64_u64(range * into, span);
+
+		state = TF_STATE_RAMP;
+		limit_ua = (drop < max_ua - floor_ua) ?
+			   (max_ua - (unsigned int)drop) : floor_ua;
+	} else {
+		state = TF_STATE_CHARGE;
+		limit_ua = max_ua;
+	}
+
+out:
+	atomic_set(&tf_state_active, state);
+	atomic_set(&tf_state_current, (int)limit_ua);
+	*out_state = state;
+	return (int)limit_ua;
+}
+
+int pulsecore_thermflow_filter_prop(struct power_supply *psy,
+				    int psp,
+				    const union power_supply_propval *val,
+				    union power_supply_propval *out_val)
+{
+	int temp_decidegc = 250;
+	unsigned int soc_pct = 50;
+	enum tf_state state;
+	int limit_ua;
+	int target_ua;
+
+	if (!pc_running() || !atomic_read(&tf_enabled) || !val || !out_val)
+		return 0;
+
+	if (psp != POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT &&
+	    psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+		return 0;
+
+	/* Avoid recursion if tf_read_battery_metrics triggers any psy callback. */
+	if (atomic_read(&tf_lookup_depth) > 0)
+		return 0;
+
+	tf_read_battery_metrics(psy, &temp_decidegc, &soc_pct);
+	limit_ua = tf_evaluate(temp_decidegc, soc_pct, &state);
+
+	if (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT) {
+		/*
+		 * For charge current: in CUTOFF / BYPASS / CAP_HOLD force 0 uA
+		 * so the battery stops charging; otherwise clamp upper bound.
+		 */
+		target_ua = limit_ua;
+		if (val->intval > target_ua) {
+			*out_val = *val;
+			out_val->intval = target_ua;
+			atomic64_inc(&tf_clamped_writes);
+			return 1;
+		}
+		return 0;
+	}
+
+	/* POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT */
+	if (state == TF_STATE_BYPASS) {
+		/*
+		 * Hardware bypass: keep USB input power alive up to
+		 * bypass_current_ua so the SoC runs from USB while battery
+		 * charge current is held at 0 uA.
+		 */
+		target_ua = (int)READ_ONCE(bypass_current_ua);
+	} else if (state == TF_STATE_CUTOFF) {
+		target_ua = (int)READ_ONCE(cutoff_input_ua);
+	} else if (state == TF_STATE_CAP_HOLD) {
+		/* Allow system load from USB while battery charging is held at 0. */
+		target_ua = (int)READ_ONCE(bypass_current_ua);
+	} else if (atomic_read(&tf_gsi_resilient)) {
+		/* Clamp input current under thermal ramp/throttle too. */
+		target_ua = limit_ua;
+	} else {
+		return 0;
+	}
+
+	if (val->intval > target_ua) {
+		*out_val = *val;
+		out_val->intval = target_ua;
+		atomic64_inc(&tf_clamped_writes);
+		return 1;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pulsecore_thermflow_filter_prop);
+
+#define TF_UINT_RW(_name, _var, _max)					\
+static ssize_t _name##_show(struct kobject *k, struct kobj_attribute *a, \
+			    char *buf)					\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(_var));	\
+}									\
+static ssize_t _name##_store(struct kobject *k, struct kobj_attribute *a, \
+			     const char *buf, size_t count)		\
+{									\
+	unsigned int v;							\
+	if (kstrtouint(buf, 0, &v) || v > _max)				\
+		return -EINVAL;						\
+	WRITE_ONCE(_var, v);						\
+	return count;							\
+}									\
+static struct kobj_attribute tf_attr_##_name = __ATTR(_name, 0644,	\
+		_name##_show, _name##_store);
+
+#define TF_INT_RW(_name, _var, _min, _max)				\
+static ssize_t _name##_show(struct kobject *k, struct kobj_attribute *a, \
+			    char *buf)					\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(_var));	\
+}									\
+static ssize_t _name##_store(struct kobject *k, struct kobj_attribute *a, \
+			     const char *buf, size_t count)		\
+{									\
+	int v;								\
+	if (kstrtoint(buf, 0, &v) || v < _min || v > _max)		\
+		return -EINVAL;						\
+	WRITE_ONCE(_var, v);						\
+	return count;							\
+}									\
+static struct kobj_attribute tf_attr_##_name = __ATTR(_name, 0644,	\
+		_name##_show, _name##_store);
+
+#define TF_BOOL_RW(_name, _atomic)					\
+static ssize_t _name##_show(struct kobject *k, struct kobj_attribute *a, \
+			    char *buf)					\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&_atomic)); \
+}									\
+static ssize_t _name##_store(struct kobject *k, struct kobj_attribute *a, \
+			     const char *buf, size_t count)		\
+{									\
+	bool v;								\
+	if (kstrtobool(buf, &v))					\
+		return -EINVAL;						\
+	atomic_set(&_atomic, v ? 1 : 0);				\
+	return count;							\
+}									\
+static struct kobj_attribute tf_attr_##_name = __ATTR(_name, 0644,	\
+		_name##_show, _name##_store);
+
+TF_BOOL_RW(enabled, tf_enabled)
+TF_BOOL_RW(bypass, tf_bypass_req)
+TF_BOOL_RW(charge_cap_enabled, tf_charge_cap_en)
+TF_BOOL_RW(gsi_resilient_mode, tf_gsi_resilient)
+
+TF_INT_RW(temp_ramp_start_mc, temp_ramp_start_mc, 0, 60000)
+TF_INT_RW(temp_throttle_mc, temp_throttle_mc, 0, 65000)
+TF_INT_RW(temp_cutoff_mc, temp_cutoff_mc, 20000, 80000)
+TF_UINT_RW(hysteresis_mc, hysteresis_mc, 20000)
+TF_UINT_RW(max_current_ua, max_current_ua, 10000000)
+TF_UINT_RW(throttle_current_ua, throttle_current_ua, 10000000)
+TF_UINT_RW(bypass_current_ua, bypass_current_ua, 10000000)
+TF_UINT_RW(charge_cap_pct, charge_cap_pct, 100)
+TF_UINT_RW(charge_resume_pct, charge_resume_pct, 99)
+
+static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
+			  char *buf)
+{
+	int st = atomic_read(&tf_state_active);
+
+	if (st < 0 || st >= TF_STATE_MAX)
+		st = TF_STATE_CHARGE;
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "%s temp_mc=%d soc=%d current_ua=%d cap=%d bypass=%d clamped=%lld\n",
+			 tf_state_names[st],
+			 atomic_read(&tf_state_temp_mc),
+			 atomic_read(&tf_state_soc),
+			 atomic_read(&tf_state_current),
+			 atomic_read(&tf_charge_cap_en),
+			 atomic_read(&tf_bypass_req) || atomic_read(&tf_hw_bypass_en),
+			 (long long)atomic64_read(&tf_clamped_writes));
+}
+static struct kobj_attribute tf_attr_state = __ATTR_RO(state);
+
+static struct attribute *tf_attrs[] = {
+	&tf_attr_enabled.attr,
+	&tf_attr_bypass.attr,
+	&tf_attr_charge_cap_enabled.attr,
+	&tf_attr_gsi_resilient_mode.attr,
+	&tf_attr_temp_ramp_start_mc.attr,
+	&tf_attr_temp_throttle_mc.attr,
+	&tf_attr_temp_cutoff_mc.attr,
+	&tf_attr_hysteresis_mc.attr,
+	&tf_attr_max_current_ua.attr,
+	&tf_attr_throttle_current_ua.attr,
+	&tf_attr_bypass_current_ua.attr,
+	&tf_attr_charge_cap_pct.attr,
+	&tf_attr_charge_resume_pct.attr,
+	&tf_attr_state.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(tf);
+
+static struct kobj_type tf_ktype = {
+	.sysfs_ops	= &kobj_sysfs_ops,
+	.release	= pc_static_kobj_release,
+	.default_groups = tf_groups,
+};
+
+int __init thermflow_init(void)
+{
+	int ret;
+
+	pc_subsystems[PC_SUBSYS_THERMFLOW].apply_profile = tf_apply_profile;
+	ret = kobject_init_and_add(&pc_subsystems[PC_SUBSYS_THERMFLOW].kobj,
+				   &tf_ktype, pc_root_kobj, "%s",
+				   pc_subsystems[PC_SUBSYS_THERMFLOW].name);
+	if (!ret)
+		pc_subsystems[PC_SUBSYS_THERMFLOW].registered = true;
+	return ret;
+}
+
+void thermflow_exit(void)
+{
+	if (pc_subsystems[PC_SUBSYS_THERMFLOW].registered) {
+		kobject_put(&pc_subsystems[PC_SUBSYS_THERMFLOW].kobj);
+		pc_subsystems[PC_SUBSYS_THERMFLOW].registered = false;
+	}
+}

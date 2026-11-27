@@ -1,0 +1,330 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * MemPulse: MGLRU working-set TTL, swappiness bias (wired to both MGLRU and
+ * classic LRU), ZRAM compression preference, and foreground-chain OOM
+ * protection.
+ */
+#define pr_fmt(fmt) "mempulse: " fmt
+
+#include <linux/module.h>
+#include <linux/mm.h>
+#include <linux/swap.h>
+#include <linux/atomic.h>
+#include <linux/sysfs.h>
+#include <linux/string.h>
+#include <linux/spinlock.h>
+#include <linux/percpu.h>
+#include <linux/sched/signal.h>
+#include "pulsecore_internal.h"
+
+/* MGLRU doc: 1000-2000 ms kills thrash jank; > 3000 ms risks early OOMs. */
+#define MP_MGLRU_TTL_MAX_MS	5000
+#define MP_FG_COMM_LEN		TASK_COMM_LEN
+
+static atomic_t mp_enabled		= ATOMIC_INIT(1);
+static int swappiness_bias;
+static unsigned int mglru_min_ttl_ms	= 1500;
+static unsigned int fg_chain_depth	= 3;
+static char zram_comp_algo[16]		= "lz4kd";
+
+/* Deduplicated foreground-chain ring buffer (most recent N foreground comms). */
+static DEFINE_RAW_SPINLOCK(fg_chain_lock);
+static char fg_chain[MP_FG_CHAIN_MAX][MP_FG_COMM_LEN];
+static unsigned int fg_chain_pos;
+
+static DEFINE_PER_CPU(unsigned long, mp_oom_protections);
+
+static void mp_apply_profile(const struct pc_profile_data *cfg)
+{
+	WRITE_ONCE(swappiness_bias, cfg->mp_swappiness_bias);
+	WRITE_ONCE(mglru_min_ttl_ms, cfg->mp_mglru_min_ttl_ms);
+	WRITE_ONCE(fg_chain_depth,
+		   min_t(unsigned int, cfg->mp_fg_chain_depth, MP_FG_CHAIN_MAX));
+	if (cfg->mp_zram_comp)
+		strlcpy(zram_comp_algo, cfg->mp_zram_comp, sizeof(zram_comp_algo));
+}
+
+bool mp_task_in_fg_chain(const char *comm)
+{
+	unsigned int depth = READ_ONCE(fg_chain_depth);
+	unsigned long flags;
+	unsigned int i;
+	bool found = false;
+
+	if (!comm || !comm[0] || !depth)
+		return false;
+
+	if (depth > MP_FG_CHAIN_MAX)
+		depth = MP_FG_CHAIN_MAX;
+
+	raw_spin_lock_irqsave(&fg_chain_lock, flags);
+	for (i = 0; i < depth; i++) {
+		unsigned int idx = (fg_chain_pos + MP_FG_CHAIN_MAX - 1 - i) %
+				   MP_FG_CHAIN_MAX;
+
+		if (fg_chain[idx][0] &&
+		    !strncmp(fg_chain[idx], comm, MP_FG_COMM_LEN - 1)) {
+			found = true;
+			break;
+		}
+	}
+	raw_spin_unlock_irqrestore(&fg_chain_lock, flags);
+	return found;
+}
+
+/*
+ * Record a foreground task's comm into the deduplicated fg chain.
+ * Uses trylock so it never contends or stalls scheduler hot paths.
+ */
+void pulsecore_mempulse_note_fg_task(struct task_struct *task)
+{
+	unsigned long flags;
+	unsigned int last;
+	int i;
+
+	if (!pc_running() || !atomic_read(&mp_enabled) || !task)
+		return;
+	if (!READ_ONCE(fg_chain_depth))
+		return;
+
+	/* Fast lock-free check against the most recent entry. */
+	last = (READ_ONCE(fg_chain_pos) + MP_FG_CHAIN_MAX - 1) % MP_FG_CHAIN_MAX;
+	if (fg_chain[last][0] &&
+	    !strncmp(fg_chain[last], task->comm, MP_FG_COMM_LEN - 1))
+		return;
+
+	if (!raw_spin_trylock_irqsave(&fg_chain_lock, flags))
+		return;
+
+	/* Deduplicate across the active chain. */
+	for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
+		if (fg_chain[i][0] &&
+		    !strncmp(fg_chain[i], task->comm, MP_FG_COMM_LEN - 1))
+			goto out_unlock;
+	}
+
+	strlcpy(fg_chain[fg_chain_pos], task->comm, MP_FG_COMM_LEN);
+	fg_chain_pos = (fg_chain_pos + 1) % MP_FG_CHAIN_MAX;
+
+out_unlock:
+	raw_spin_unlock_irqrestore(&fg_chain_lock, flags);
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_note_fg_task);
+
+/*
+ * Wired into MGLRU lru_gen_age_node() in mm/vmscan.c.
+ * Returns the configured TTL in ms when MemPulse is active, or fallback_ms.
+ */
+unsigned int pulsecore_mempulse_mglru_ttl_ms(unsigned int fallback_ms)
+{
+	if (!pc_running() || !atomic_read(&mp_enabled))
+		return fallback_ms;
+	return READ_ONCE(mglru_min_ttl_ms);
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_mglru_ttl_ms);
+
+/*
+ * Wired into both MGLRU get_swappiness() and classic get_scan_count().
+ */
+int pulsecore_mempulse_effective_swappiness(int base)
+{
+	int sw;
+
+	if (!pc_running() || !atomic_read(&mp_enabled))
+		return base;
+	sw = base + READ_ONCE(swappiness_bias);
+	return clamp(sw, 0, 200);
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_effective_swappiness);
+
+/*
+ * Wired into mm/oom_kill.c AFTER oom_badness().
+ * Protects Android foreground/visible tasks (oom_score_adj <= 100) and
+ * recently-active foreground-chain tasks from premature OOM selection.
+ */
+bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
+{
+	bool prot = false;
+
+	if (!pc_running() || !atomic_read(&mp_enabled) || !task)
+		return false;
+
+	if (task->signal) {
+		short adj = READ_ONCE(task->signal->oom_score_adj);
+
+		if (adj <= 100)
+			prot = true;
+	}
+
+	if (!prot && mp_task_in_fg_chain(task->comm))
+		prot = true;
+
+	if (prot)
+		this_cpu_inc(mp_oom_protections);
+
+	return prot;
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_task_is_protected);
+
+static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&mp_enabled));
+}
+static ssize_t enabled_store(struct kobject *k, struct kobj_attribute *a,
+			     const char *buf, size_t count)
+{
+	bool v;
+
+	if (kstrtobool(buf, &v))
+		return -EINVAL;
+	atomic_set(&mp_enabled, v ? 1 : 0);
+	return count;
+}
+static struct kobj_attribute mp_attr_enabled =
+	__ATTR(enabled, 0644, enabled_show, enabled_store);
+
+#define MP_UINT_RW(_name, _var, _max)					\
+static ssize_t _name##_show(struct kobject *k, struct kobj_attribute *a, \
+			    char *buf)					\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(_var));	\
+}									\
+static ssize_t _name##_store(struct kobject *k, struct kobj_attribute *a, \
+			     const char *buf, size_t count)		\
+{									\
+	unsigned int v;							\
+	if (kstrtouint(buf, 0, &v) || v > _max)				\
+		return -EINVAL;						\
+	WRITE_ONCE(_var, v);						\
+	return count;							\
+}									\
+static struct kobj_attribute mp_attr_##_name = __ATTR(_name, 0644,	\
+		_name##_show, _name##_store);
+
+static ssize_t swappiness_bias_show(struct kobject *k, struct kobj_attribute *a,
+				    char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(swappiness_bias));
+}
+static ssize_t swappiness_bias_store(struct kobject *k, struct kobj_attribute *a,
+				     const char *buf, size_t count)
+{
+	int v;
+
+	if (kstrtoint(buf, 0, &v) || v < -100 || v > 100)
+		return -EINVAL;
+	WRITE_ONCE(swappiness_bias, v);
+	return count;
+}
+static struct kobj_attribute mp_attr_swappiness_bias =
+	__ATTR(swappiness_bias, 0644, swappiness_bias_show, swappiness_bias_store);
+
+MP_UINT_RW(mglru_min_ttl_ms, mglru_min_ttl_ms, MP_MGLRU_TTL_MAX_MS)
+MP_UINT_RW(fg_chain_depth, fg_chain_depth, MP_FG_CHAIN_MAX)
+
+static ssize_t zram_comp_algo_show(struct kobject *k, struct kobj_attribute *a,
+				   char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%s\n", zram_comp_algo);
+}
+static ssize_t zram_comp_algo_store(struct kobject *k, struct kobj_attribute *a,
+				    const char *buf, size_t count)
+{
+	static const char * const valid[] = {
+		"lzo", "lzo-rle", "lz4", "lz4hc", "lz4k", "lz4kd", "zstd",
+	};
+	char tmp[16];
+	int i;
+
+	if (sscanf(buf, "%15s", tmp) != 1)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(valid); i++) {
+		if (!strcmp(tmp, valid[i])) {
+			strlcpy(zram_comp_algo, tmp, sizeof(zram_comp_algo));
+			return count;
+		}
+	}
+	return -EINVAL;
+}
+static struct kobj_attribute mp_attr_zram_comp =
+	__ATTR(zram_comp_algo, 0644, zram_comp_algo_show, zram_comp_algo_store);
+
+static ssize_t fg_chain_show(struct kobject *k, struct kobj_attribute *a,
+			     char *buf)
+{
+	unsigned long flags;
+	ssize_t len = 0;
+	int i;
+
+	raw_spin_lock_irqsave(&fg_chain_lock, flags);
+	for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
+		unsigned int idx = (fg_chain_pos + MP_FG_CHAIN_MAX - 1 - i) %
+				   MP_FG_CHAIN_MAX;
+		if (fg_chain[idx][0])
+			len += scnprintf(buf + len, PAGE_SIZE - len, "%s%s",
+					 len ? " " : "", fg_chain[idx]);
+	}
+	raw_spin_unlock_irqrestore(&fg_chain_lock, flags);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	return len;
+}
+static struct kobj_attribute mp_attr_fg_chain = __ATTR_RO(fg_chain);
+
+static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
+			  char *buf)
+{
+	unsigned long ram_mb = ((u64)pc_totalram_pages() << (PAGE_SHIFT - 10)) >> 10;
+	unsigned long oom_prot = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		oom_prot += per_cpu(mp_oom_protections, cpu);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u fg_chain_depth=%u oom_protections=%lu\n",
+			 ram_mb,
+			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
+			 READ_ONCE(mglru_min_ttl_ms),
+			 READ_ONCE(fg_chain_depth),
+			 oom_prot);
+}
+static struct kobj_attribute mp_attr_stats = __ATTR_RO(stats);
+
+static struct attribute *mp_attrs[] = {
+	&mp_attr_enabled.attr,
+	&mp_attr_swappiness_bias.attr,
+	&mp_attr_mglru_min_ttl_ms.attr,
+	&mp_attr_fg_chain_depth.attr,
+	&mp_attr_zram_comp.attr,
+	&mp_attr_fg_chain.attr,
+	&mp_attr_stats.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mp);
+
+static struct kobj_type mp_ktype = {
+	.sysfs_ops	= &kobj_sysfs_ops,
+	.release	= pc_static_kobj_release,
+	.default_groups = mp_groups,
+};
+
+int __init mempulse_init(void)
+{
+	int ret;
+
+	pc_subsystems[PC_SUBSYS_MEMPULSE].apply_profile = mp_apply_profile;
+	ret = kobject_init_and_add(&pc_subsystems[PC_SUBSYS_MEMPULSE].kobj,
+				   &mp_ktype, pc_root_kobj, "%s",
+				   pc_subsystems[PC_SUBSYS_MEMPULSE].name);
+	if (!ret)
+		pc_subsystems[PC_SUBSYS_MEMPULSE].registered = true;
+	return ret;
+}
+
+void mempulse_exit(void)
+{
+	if (pc_subsystems[PC_SUBSYS_MEMPULSE].registered) {
+		kobject_put(&pc_subsystems[PC_SUBSYS_MEMPULSE].kobj);
+		pc_subsystems[PC_SUBSYS_MEMPULSE].registered = false;
+	}
+}
