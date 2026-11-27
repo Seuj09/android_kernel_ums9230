@@ -17,7 +17,8 @@ MODULE_DESCRIPTION("PulseCore kernel QoL core (v" PULSECORE_VERSION ")");
 #define PC_ROOT_NAME	"pulsecore"
 
 struct kobject *pc_root_kobj;
-static atomic_t pc_state_enabled = ATOMIC_INIT(1);
+/* Stay dormant during early boot until all subsystems finish initializing. */
+static atomic_t pc_state_enabled = ATOMIC_INIT(0);
 static atomic_t pc_state_profile = ATOMIC_INIT(PC_PROFILE_BALANCED);
 
 /*
@@ -275,6 +276,8 @@ static int __init pulsecore_core_init(void)
 		goto err_fp;
 
 	pc_apply_profile_all(pulsecore_profile());
+	smp_wmb();
+	atomic_set(&pc_state_enabled, 1);
 
 	pr_info("PulseCore %s loaded, profile=%s\n", PULSECORE_VERSION,
 		pulsecore_profile_name(pulsecore_profile()));

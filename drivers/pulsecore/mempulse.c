@@ -27,8 +27,8 @@ static unsigned int mglru_min_ttl_ms	= 1500;
 static unsigned int fg_chain_depth	= 3;
 static char zram_comp_algo[16]		= "lz4kd";
 
-/* Deduplicated foreground-chain ring buffer (most recent N foreground comms). */
-static DEFINE_RAW_SPINLOCK(fg_chain_lock);
+/* Deduplicated foreground-chain ring buffer (lock-free cmpxchg guard). */
+static atomic_t fg_chain_busy		= ATOMIC_INIT(0);
 static char fg_chain[MP_FG_CHAIN_MAX][MP_FG_COMM_LEN];
 static unsigned int fg_chain_pos;
 
@@ -47,8 +47,7 @@ static void mp_apply_profile(const struct pc_profile_data *cfg)
 bool mp_task_in_fg_chain(const char *comm)
 {
 	unsigned int depth = READ_ONCE(fg_chain_depth);
-	unsigned long flags;
-	unsigned int i;
+	unsigned int pos, i;
 	bool found = false;
 
 	if (!comm || !comm[0] || !depth)
@@ -57,9 +56,12 @@ bool mp_task_in_fg_chain(const char *comm)
 	if (depth > MP_FG_CHAIN_MAX)
 		depth = MP_FG_CHAIN_MAX;
 
-	raw_spin_lock_irqsave(&fg_chain_lock, flags);
+	if (atomic_cmpxchg_acquire(&fg_chain_busy, 0, 1) != 0)
+		return false;
+
+	pos = READ_ONCE(fg_chain_pos);
 	for (i = 0; i < depth; i++) {
-		unsigned int idx = (fg_chain_pos + MP_FG_CHAIN_MAX - 1 - i) %
+		unsigned int idx = (pos + MP_FG_CHAIN_MAX - 1 - i) %
 				   MP_FG_CHAIN_MAX;
 
 		if (fg_chain[idx][0] &&
@@ -68,18 +70,17 @@ bool mp_task_in_fg_chain(const char *comm)
 			break;
 		}
 	}
-	raw_spin_unlock_irqrestore(&fg_chain_lock, flags);
+	atomic_set_release(&fg_chain_busy, 0);
 	return found;
 }
 
 /*
  * Record a foreground task's comm into the deduplicated fg chain.
- * Uses trylock so it never contends or stalls scheduler hot paths.
+ * Completely lock-free (no spinlocks / IRQ-flag ops inside scheduler rq->lock).
  */
 void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 {
-	unsigned long flags;
-	unsigned int last;
+	unsigned int last, pos;
 	int i;
 
 	if (!pc_running() || !atomic_read(&mp_enabled) || !task)
@@ -93,21 +94,22 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 	    !strncmp(fg_chain[last], task->comm, MP_FG_COMM_LEN - 1))
 		return;
 
-	if (!raw_spin_trylock_irqsave(&fg_chain_lock, flags))
+	if (atomic_cmpxchg_acquire(&fg_chain_busy, 0, 1) != 0)
 		return;
 
 	/* Deduplicate across the active chain. */
 	for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
 		if (fg_chain[i][0] &&
 		    !strncmp(fg_chain[i], task->comm, MP_FG_COMM_LEN - 1))
-			goto out_unlock;
+			goto out_release;
 	}
 
-	strlcpy(fg_chain[fg_chain_pos], task->comm, MP_FG_COMM_LEN);
-	fg_chain_pos = (fg_chain_pos + 1) % MP_FG_CHAIN_MAX;
+	pos = READ_ONCE(fg_chain_pos);
+	strlcpy(fg_chain[pos], task->comm, MP_FG_COMM_LEN);
+	WRITE_ONCE(fg_chain_pos, (pos + 1) % MP_FG_CHAIN_MAX);
 
-out_unlock:
-	raw_spin_unlock_irqrestore(&fg_chain_lock, flags);
+out_release:
+	atomic_set_release(&fg_chain_busy, 0);
 }
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_note_fg_task);
 
@@ -252,19 +254,22 @@ static struct kobj_attribute mp_attr_zram_comp =
 static ssize_t fg_chain_show(struct kobject *k, struct kobj_attribute *a,
 			     char *buf)
 {
-	unsigned long flags;
+	unsigned int pos;
 	ssize_t len = 0;
 	int i;
 
-	raw_spin_lock_irqsave(&fg_chain_lock, flags);
-	for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
-		unsigned int idx = (fg_chain_pos + MP_FG_CHAIN_MAX - 1 - i) %
-				   MP_FG_CHAIN_MAX;
-		if (fg_chain[idx][0])
-			len += scnprintf(buf + len, PAGE_SIZE - len, "%s%s",
-					 len ? " " : "", fg_chain[idx]);
+	if (atomic_cmpxchg_acquire(&fg_chain_busy, 0, 1) == 0) {
+		pos = READ_ONCE(fg_chain_pos);
+		for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
+			unsigned int idx = (pos + MP_FG_CHAIN_MAX - 1 - i) %
+					   MP_FG_CHAIN_MAX;
+			if (fg_chain[idx][0])
+				len += scnprintf(buf + len, PAGE_SIZE - len,
+						 "%s%s", len ? " " : "",
+						 fg_chain[idx]);
+		}
+		atomic_set_release(&fg_chain_busy, 0);
 	}
-	raw_spin_unlock_irqrestore(&fg_chain_lock, flags);
 	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
 	return len;
 }

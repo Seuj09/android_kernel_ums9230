@@ -3,19 +3,24 @@
  * ThermFlow: continuous thermal charge-current ramp, SOC cap with true
  * hysteresis, hardware charge-bypass, and GSI thermal-HAL resilience.
  *
- * Intercepts power_supply_set_property() at the core layer so userspace
- * thermal HALs cannot override kernel-side thermal/SOC safety decisions.
+ * Locking safety:
+ *   pulsecore_thermflow_filter_prop() runs inside power_supply_set_property(),
+ *   where callers may already hold charger/battery driver mutexes. Therefore
+ *   filter_prop() is 100% LOCK-FREE and NEVER calls get_property() or
+ *   power_supply_get_by_name() synchronously. Battery temperature and SOC are
+ *   refreshed asynchronously via power_supply_notifier + workqueue.
  */
 #define pr_fmt(fmt) "thermflow: " fmt
 
 #include <linux/module.h>
 #include <linux/power_supply.h>
+#include <linux/notifier.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
 #include <linux/atomic.h>
 #include <linux/sysfs.h>
 #include <linux/string.h>
 #include <linux/math64.h>
-#include <linux/preempt.h>
-#include <linux/irqflags.h>
 #include "pulsecore_internal.h"
 
 /* Thermal decision points, in millidegrees C (signed for cold temps). */
@@ -37,13 +42,14 @@ static atomic_t tf_charge_cap_en	= ATOMIC_INIT(0);	/* profile/user SOC cap enabl
 static atomic_t tf_hw_bypass_en		= ATOMIC_INIT(0);	/* profile bypass-at-cap enable */
 static atomic_t tf_gsi_resilient	= ATOMIC_INIT(1);
 
-/* Live telemetry (read via sysfs). */
+/* Cached battery telemetry updated asynchronously outside psy locks. */
+static atomic_t tf_metrics_valid	= ATOMIC_INIT(0);
 static atomic_t tf_state_temp_mc	= ATOMIC_INIT(25000);
 static atomic_t tf_state_soc		= ATOMIC_INIT(50);
 static atomic_t tf_state_current	= ATOMIC_INIT(0);
 static atomic_t tf_state_active		= ATOMIC_INIT(0);
 static atomic64_t tf_clamped_writes	= ATOMIC64_INIT(0);
-static atomic_t tf_lookup_depth		= ATOMIC_INIT(0);
+static unsigned long tf_last_poll_jiffies;
 
 enum tf_state {
 	TF_STATE_CHARGE = 0,	/* full max_current_ua */
@@ -69,68 +75,84 @@ static void tf_apply_profile(const struct pc_profile_data *cfg)
 }
 
 /*
- * Query battery temperature (decidegC) and SOC (%) safely.
- * Charger power_supply devices (e.g. sc2721-charger, sgm41512, usb) usually
- * do not expose TEMP or CAPACITY; those live on "battery" or "sc27xx-fgu".
+ * Asynchronous worker: safely queries "battery" / "sc27xx-fgu" / "bms" in
+ * process context, completely decoupled from any power_supply_set_property()
+ * caller locks.
  */
-static bool tf_read_battery_metrics(struct power_supply *psy,
-				    int *temp_decidegc, unsigned int *soc_pct)
+static void tf_poll_work_fn(struct work_struct *work)
 {
+	static const char * const sources[] = {
+		"battery", "sc27xx-fgu", "bms",
+	};
 	union power_supply_propval t = { .intval = 250 };
 	union power_supply_propval c = { .intval = 50 };
 	bool got_temp = false, got_soc = false;
+	int i;
 
-	if (psy && psy->desc && psy->desc->get_property) {
-		if (!psy->desc->get_property(psy, POWER_SUPPLY_PROP_TEMP, &t))
+	for (i = 0; i < ARRAY_SIZE(sources) && (!got_temp || !got_soc); i++) {
+		struct power_supply *src = power_supply_get_by_name(sources[i]);
+
+		if (!src)
+			continue;
+		if (!got_temp &&
+		    !power_supply_get_property(src, POWER_SUPPLY_PROP_TEMP, &t))
 			got_temp = true;
-		if (!psy->desc->get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &c))
+		if (!got_soc &&
+		    !power_supply_get_property(src, POWER_SUPPLY_PROP_CAPACITY, &c))
 			got_soc = true;
+		power_supply_put(src);
 	}
 
-	if ((!got_temp || !got_soc) && !in_atomic() && !irqs_disabled()) {
-		if (atomic_inc_return(&tf_lookup_depth) == 1) {
-			static const char * const sources[] = {
-				"battery", "sc27xx-fgu", "bms",
-			};
-			int i;
-
-			for (i = 0; i < ARRAY_SIZE(sources) && (!got_temp || !got_soc); i++) {
-				struct power_supply *src;
-
-				if (psy && psy->desc && psy->desc->name &&
-				    !strcmp(psy->desc->name, sources[i]))
-					continue;
-
-				src = power_supply_get_by_name(sources[i]);
-				if (!src)
-					continue;
-				if (!got_temp &&
-				    !power_supply_get_property(src, POWER_SUPPLY_PROP_TEMP, &t))
-					got_temp = true;
-				if (!got_soc &&
-				    !power_supply_get_property(src, POWER_SUPPLY_PROP_CAPACITY, &c))
-					got_soc = true;
-				power_supply_put(src);
-			}
-		}
-		atomic_dec(&tf_lookup_depth);
-	}
-
-	*temp_decidegc = got_temp ? t.intval :
-		(atomic_read(&tf_state_temp_mc) / 100);
-	*soc_pct = got_soc ? (unsigned int)clamp(c.intval, 0, 100) :
-		(unsigned int)clamp(atomic_read(&tf_state_soc), 0, 100);
-	return got_temp || got_soc;
+	if (got_temp)
+		atomic_set(&tf_state_temp_mc, pulsecore_decidegc_to_mc(t.intval));
+	if (got_soc)
+		atomic_set(&tf_state_soc, clamp(c.intval, 0, 100));
+	if (got_temp || got_soc)
+		atomic_set(&tf_metrics_valid, 1);
 }
 
+static DECLARE_WORK(tf_poll_work, tf_poll_work_fn);
+
+static void tf_schedule_refresh(void)
+{
+	unsigned long now = jiffies;
+	unsigned long last = READ_ONCE(tf_last_poll_jiffies);
+
+	if (time_after_eq(now, last + HZ)) {
+		WRITE_ONCE(tf_last_poll_jiffies, now);
+		schedule_work(&tf_poll_work);
+	}
+}
+
+static int tf_psy_notifier_cb(struct notifier_block *nb,
+			      unsigned long event, void *data)
+{
+	struct power_supply *psy = data;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+
+	if (!strcmp(psy->desc->name, "battery") ||
+	    !strcmp(psy->desc->name, "sc27xx-fgu") ||
+	    !strcmp(psy->desc->name, "bms"))
+		tf_schedule_refresh();
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block tf_psy_nb = {
+	.notifier_call = tf_psy_notifier_cb,
+};
+static bool tf_nb_registered;
+
 /*
- * Compute ThermFlow state and target charge-current limit (uA).
- * Implements both thermal hysteresis and SOC cap hysteresis properly.
+ * Compute ThermFlow state and target charge-current limit (uA) from cached
+ * atomic metrics. Implements both thermal hysteresis and SOC cap hysteresis.
  */
-static int tf_evaluate(int battery_temp_decidegc, unsigned int battery_soc_pct,
+static int tf_evaluate(int temp_mc, unsigned int battery_soc_pct,
 		       enum tf_state *out_state)
 {
-	int temp_mc = pulsecore_decidegc_to_mc(battery_temp_decidegc);
 	int start_mc = READ_ONCE(temp_ramp_start_mc);
 	int throttle_mc = READ_ONCE(temp_throttle_mc);
 	int cutoff_mc = READ_ONCE(temp_cutoff_mc);
@@ -145,9 +167,6 @@ static int tf_evaluate(int battery_temp_decidegc, unsigned int battery_soc_pct,
 	int prev_state = atomic_read(&tf_state_active);
 	enum tf_state state;
 	unsigned int limit_ua;
-
-	atomic_set(&tf_state_temp_mc, temp_mc);
-	atomic_set(&tf_state_soc, (int)battery_soc_pct);
 
 	if (resume_pct >= cap_pct && cap_pct > 0)
 		resume_pct = cap_pct - 1;
@@ -213,8 +232,8 @@ int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 				    const union power_supply_propval *val,
 				    union power_supply_propval *out_val)
 {
-	int temp_decidegc = 250;
-	unsigned int soc_pct = 50;
+	int temp_mc;
+	unsigned int soc_pct;
 	enum tf_state state;
 	int limit_ua;
 	int target_ua;
@@ -226,18 +245,18 @@ int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 	    psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
 		return 0;
 
-	/* Avoid recursion if tf_read_battery_metrics triggers any psy callback. */
-	if (atomic_read(&tf_lookup_depth) > 0)
+	/* Queue an async refresh (never blocks or acquires psy locks here). */
+	tf_schedule_refresh();
+
+	/* Do not interfere until a real battery reading has been cached. */
+	if (!atomic_read(&tf_metrics_valid))
 		return 0;
 
-	tf_read_battery_metrics(psy, &temp_decidegc, &soc_pct);
-	limit_ua = tf_evaluate(temp_decidegc, soc_pct, &state);
+	temp_mc = atomic_read(&tf_state_temp_mc);
+	soc_pct = (unsigned int)clamp(atomic_read(&tf_state_soc), 0, 100);
+	limit_ua = tf_evaluate(temp_mc, soc_pct, &state);
 
 	if (psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT) {
-		/*
-		 * For charge current: in CUTOFF / BYPASS / CAP_HOLD force 0 uA
-		 * so the battery stops charging; otherwise clamp upper bound.
-		 */
 		target_ua = limit_ua;
 		if (val->intval > target_ua) {
 			*out_val = *val;
@@ -250,19 +269,12 @@ int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 
 	/* POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT */
 	if (state == TF_STATE_BYPASS) {
-		/*
-		 * Hardware bypass: keep USB input power alive up to
-		 * bypass_current_ua so the SoC runs from USB while battery
-		 * charge current is held at 0 uA.
-		 */
 		target_ua = (int)READ_ONCE(bypass_current_ua);
 	} else if (state == TF_STATE_CUTOFF) {
 		target_ua = (int)READ_ONCE(cutoff_input_ua);
 	} else if (state == TF_STATE_CAP_HOLD) {
-		/* Allow system load from USB while battery charging is held at 0. */
 		target_ua = (int)READ_ONCE(bypass_current_ua);
 	} else if (atomic_read(&tf_gsi_resilient)) {
-		/* Clamp input current under thermal ramp/throttle too. */
 		target_ua = limit_ua;
 	} else {
 		return 0;
@@ -356,13 +368,14 @@ static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
 		st = TF_STATE_CHARGE;
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "%s temp_mc=%d soc=%d current_ua=%d cap=%d bypass=%d clamped=%lld\n",
+			 "%s temp_mc=%d soc=%d current_ua=%d cap=%d bypass=%d valid=%d clamped=%lld\n",
 			 tf_state_names[st],
 			 atomic_read(&tf_state_temp_mc),
 			 atomic_read(&tf_state_soc),
 			 atomic_read(&tf_state_current),
 			 atomic_read(&tf_charge_cap_en),
 			 atomic_read(&tf_bypass_req) || atomic_read(&tf_hw_bypass_en),
+			 atomic_read(&tf_metrics_valid),
 			 (long long)atomic64_read(&tf_clamped_writes));
 }
 static struct kobj_attribute tf_attr_state = __ATTR_RO(state);
@@ -396,17 +409,28 @@ int __init thermflow_init(void)
 {
 	int ret;
 
+	WRITE_ONCE(tf_last_poll_jiffies, jiffies - HZ);
 	pc_subsystems[PC_SUBSYS_THERMFLOW].apply_profile = tf_apply_profile;
 	ret = kobject_init_and_add(&pc_subsystems[PC_SUBSYS_THERMFLOW].kobj,
 				   &tf_ktype, pc_root_kobj, "%s",
 				   pc_subsystems[PC_SUBSYS_THERMFLOW].name);
-	if (!ret)
-		pc_subsystems[PC_SUBSYS_THERMFLOW].registered = true;
-	return ret;
+	if (ret)
+		return ret;
+
+	pc_subsystems[PC_SUBSYS_THERMFLOW].registered = true;
+	if (!power_supply_reg_notifier(&tf_psy_nb))
+		tf_nb_registered = true;
+	schedule_work(&tf_poll_work);
+	return 0;
 }
 
 void thermflow_exit(void)
 {
+	if (tf_nb_registered) {
+		power_supply_unreg_notifier(&tf_psy_nb);
+		tf_nb_registered = false;
+	}
+	cancel_work_sync(&tf_poll_work);
 	if (pc_subsystems[PC_SUBSYS_THERMFLOW].registered) {
 		kobject_put(&pc_subsystems[PC_SUBSYS_THERMFLOW].kobj);
 		pc_subsystems[PC_SUBSYS_THERMFLOW].registered = false;

@@ -365,10 +365,18 @@ int update_devfreq(struct devfreq *devfreq)
 	min_freq = max(devfreq->scaling_min_freq, devfreq->min_freq);
 
 #ifdef CONFIG_PULSECORE_FRAMEPULSE
-	{
+	/*
+	 * Only apply FramePulse devfreq floor to demand-scaled governors
+	 * (e.g. Mali GPU simple_ondemand). Never override Unisoc firmware/
+	 * display governors (sprd_vote DDR, dpu_dvfs, gsp_dvfs, vsp_dvfs)
+	 * which expect exact table/scene values.
+	 */
+	if (devfreq->governor && devfreq->governor->name &&
+	    !strcmp(devfreq->governor->name, "simple_ondemand")) {
 		unsigned int fp_pct = pulsecore_framepulse_devfreq_floor_pct();
 
-		if (fp_pct && max_freq > min_freq) {
+		if (fp_pct && max_freq > min_freq &&
+		    max_freq < (ULONG_MAX / 100)) {
 			unsigned long fp_freq = min_freq +
 				div_u64((u64)(max_freq - min_freq) * fp_pct, 100);
 
