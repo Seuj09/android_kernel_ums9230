@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v0.7.0)
+ * PulseCore - public kernel hook API (v0.8.0)
  *
  * Seven coordinated, KMI-safe Android QoL subsystems with zero-overhead
  * compile-time no-op stubs when disabled:
- *   ThermFlow, MemPulse (+CompactGuard), MemSched (+EEVDF latency & CASS),
- *   FramePulse (+LaunchPulse), IOFlow (+iowait gating), BinderPulse, and
- *   PulseGuard (self-healing stability supervisor).
+ *   ThermFlow, MemPulse (+CompactGuard, SwapFlow, SlabShield), MemSched
+ *   (+EEVDF latency & CASS), FramePulse (+LaunchPulse), IOFlow (+iowait gate,
+ *   WriteFlow), BinderPulse, and PulseGuard (self-healing stability supervisor).
  */
 #ifndef _LINUX_PULSECORE_H
 #define _LINUX_PULSECORE_H
@@ -14,7 +14,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"0.7.0"
+#define PULSECORE_VERSION	"0.8.0"
 
 struct task_struct;
 struct power_supply;
@@ -96,13 +96,17 @@ pulsecore_thermflow_filter_prop(struct power_supply *psy,
 static inline unsigned int pulsecore_thermflow_headroom(void) { return 1024; }
 #endif
 
-/* ---- MemPulse (MGLRU / vmscan / OOM / CompactGuard hooks) ---- */
+/* ---- MemPulse (MGLRU / vmscan / OOM / CompactGuard / SwapFlow / SlabShield) ---- */
 #ifdef CONFIG_PULSECORE_MEMPULSE
 int pulsecore_mempulse_effective_swappiness(int base);
 unsigned int pulsecore_mempulse_mglru_ttl_ms(unsigned int fallback_ms);
 bool pulsecore_mempulse_task_is_protected(struct task_struct *task);
 void pulsecore_mempulse_note_fg_task(struct task_struct *task);
 bool pulsecore_mempulse_allow_proactive_compact(void);
+unsigned int pulsecore_mempulse_swap_cluster(struct task_struct *task,
+					     unsigned int base_cluster);
+unsigned long long pulsecore_mempulse_scale_slab_scan(unsigned long long delta,
+						      int priority);
 #else
 static inline int pulsecore_mempulse_effective_swappiness(int base)
 {
@@ -121,6 +125,17 @@ static inline void pulsecore_mempulse_note_fg_task(struct task_struct *t) { }
 static inline bool pulsecore_mempulse_allow_proactive_compact(void)
 {
 	return true;
+}
+static inline unsigned int
+pulsecore_mempulse_swap_cluster(struct task_struct *task,
+				unsigned int base_cluster)
+{
+	return base_cluster;
+}
+static inline unsigned long long
+pulsecore_mempulse_scale_slab_scan(unsigned long long delta, int priority)
+{
+	return delta;
 }
 #endif
 
@@ -206,7 +221,7 @@ pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
 }
 #endif
 
-/* ---- IOFlow (foreground-aware readahead + schedutil iowait gating) ---- */
+/* ---- IOFlow (FG readahead + schedutil iowait gate + WriteFlow dirty pacing) ---- */
 #ifdef CONFIG_PULSECORE_IOFLOW
 unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 					 unsigned long max_pages,
@@ -214,6 +229,9 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 unsigned long pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
 						unsigned long boost,
 						unsigned long max);
+void pulsecore_ioflow_adjust_dirty_limits(struct task_struct *task,
+					  unsigned long *bg_thresh,
+					  unsigned long *thresh);
 #else
 static inline unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 						       unsigned long max_pages,
@@ -227,6 +245,10 @@ pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
 {
 	return boost;
 }
+static inline void
+pulsecore_ioflow_adjust_dirty_limits(struct task_struct *task,
+				     unsigned long *bg_thresh,
+				     unsigned long *thresh) { }
 #endif
 
 /* ---- BinderPulse (zero-alloc sync Binder IPC critical-path boost) ---- */

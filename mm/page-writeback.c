@@ -38,6 +38,7 @@
 #include <linux/sched/rt.h>
 #include <linux/sched/signal.h>
 #include <linux/mm_inline.h>
+#include <linux/pulsecore.h>
 #include <trace/events/writeback.h>
 
 #include "internal.h"
@@ -439,6 +440,9 @@ static void domain_dirty_limits(struct dirty_throttle_control *dtc)
 		bg_thresh += bg_thresh / 4 + global_wb_domain.dirty_limit / 32;
 		thresh += thresh / 4 + global_wb_domain.dirty_limit / 32;
 	}
+#ifdef CONFIG_PULSECORE_IOFLOW
+	pulsecore_ioflow_adjust_dirty_limits(tsk, &bg_thresh, &thresh);
+#endif
 	/*
 	 * Dirty throttling logic assumes the limits in page units fit into
 	 * 32-bits. This gives 16TB dirty limits max which is hopefully enough.

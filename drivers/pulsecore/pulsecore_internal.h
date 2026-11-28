@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore (v0.7.0) - internal shared types, profile table, telemetry, and
+ * PulseCore (v0.8.0) - internal shared types, profile table, telemetry, and
  * subsystem lifecycle. Internal to drivers/pulsecore/.
  */
 #ifndef _PULSECORE_INTERNAL_H
@@ -41,6 +41,7 @@ struct pc_profile_data {
 	unsigned int mp_mglru_min_ttl_ms;
 	unsigned int mp_touch_ttl_boost_ms;
 	unsigned int mp_fg_chain_depth;
+	unsigned int mp_fg_swap_cluster;
 	const char *mp_zram_comp;
 	/* MemSched */
 	unsigned int ms_penalty_scale;

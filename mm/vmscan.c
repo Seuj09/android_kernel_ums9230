@@ -592,6 +592,11 @@ static unsigned long do_shrink_slab(struct shrink_control *shrinkctl,
 		delta = freeable >> priority;
 		delta *= 4;
 		do_div(delta, shrinker->seeks);
+#ifdef CONFIG_PULSECORE_MEMPULSE
+		if (delta > 1)
+			delta = pulsecore_mempulse_scale_slab_scan(delta,
+								   priority);
+#endif
 	} else {
 		/*
 		 * These objects don't require any IO to create. Trim

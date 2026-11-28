@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore core (v0.7.0): /sys/kernel/pulsecore/ registry, live 5-profile
+ * PulseCore core (v0.8.0): /sys/kernel/pulsecore/ registry, live 5-profile
  * state machine, unified CASS steering helpers, late_initcall safe activation,
  * and unified telemetry snapshot across all 7 subsystems.
  */
@@ -34,6 +34,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_mglru_min_ttl_ms	= 1500,
 		.mp_touch_ttl_boost_ms	= 500,
 		.mp_fg_chain_depth	= 3,
+		.mp_fg_swap_cluster	= 2,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1024,
 		.ms_protect_fg_preempt	= true,
@@ -63,6 +64,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_mglru_min_ttl_ms	= 1000,
 		.mp_touch_ttl_boost_ms	= 250,
 		.mp_fg_chain_depth	= 2,
+		.mp_fg_swap_cluster	= 1,
 		.mp_zram_comp		= "lzo-rle",
 		.ms_penalty_scale	= 1280,
 		.ms_protect_fg_preempt	= true,
@@ -92,6 +94,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_mglru_min_ttl_ms	= 2000,
 		.mp_touch_ttl_boost_ms	= 750,
 		.mp_fg_chain_depth	= 4,
+		.mp_fg_swap_cluster	= 3,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1280,
 		.ms_protect_fg_preempt	= true,
@@ -121,6 +124,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_mglru_min_ttl_ms	= 1500,
 		.mp_touch_ttl_boost_ms	= 500,
 		.mp_fg_chain_depth	= 3,
+		.mp_fg_swap_cluster	= 2,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1152,
 		.ms_protect_fg_preempt	= true,
@@ -150,6 +154,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_mglru_min_ttl_ms	= 2000,
 		.mp_touch_ttl_boost_ms	= 750,
 		.mp_fg_chain_depth	= 4,
+		.mp_fg_swap_cluster	= 3,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1408,
 		.ms_protect_fg_preempt	= true,

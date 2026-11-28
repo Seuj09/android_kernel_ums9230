@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemPulse (v0.7.0): MGLRU working-set TTL (with PulseLink touch-scroll boost),
+ * MemPulse (v0.8.0): MGLRU working-set TTL (with PulseLink touch-scroll boost),
  * swappiness bias (wired to both MGLRU and classic LRU), ZRAM compression
- * preference, post-badness foreground-chain OOM protection, and CompactGuard
- * (interaction- and thermal-gated Linux 5.9+ proactive compaction).
+ * preference, post-badness foreground-chain OOM protection, CompactGuard
+ * (interaction- and thermal-gated proactive compaction), SwapFlow (task-aware
+ * ZRAM swap-in readahead for fast app switching), and SlabShield (multitasking
+ * VFS dentry/inode cache preservation).
  */
 #define pr_fmt(fmt) "mempulse: " fmt
 
@@ -22,6 +24,7 @@
 #define MP_MGLRU_TTL_MAX_MS	5000U
 #define MP_TOUCH_TTL_CAP_MS	3000U
 #define MP_FG_COMM_LEN		TASK_COMM_LEN
+#define MP_SWAP_CLUSTER_MAX	4U	/* max 16 pages = 64 KiB swap-in */
 
 static atomic_t mp_enabled		= ATOMIC_INIT(1);
 static int swappiness_bias;
@@ -29,6 +32,9 @@ static unsigned int mglru_min_ttl_ms	= 1500;
 static unsigned int touch_ttl_boost_ms	= 500;
 static unsigned int fg_chain_depth	= 3;
 static unsigned int compact_gate	= 1;
+static unsigned int swapflow_enabled	= 1;
+static unsigned int fg_swap_cluster	= 2;	/* 4 pages = 16 KiB */
+static unsigned int slabshield_enabled	= 1;
 
 static DEFINE_MUTEX(mp_zram_lock);
 static char zram_comp_algo[16]		= "lz4kd";
@@ -40,6 +46,10 @@ static unsigned int fg_chain_pos;
 
 static DEFINE_PER_CPU(unsigned long, mp_oom_protections);
 static DEFINE_PER_CPU(unsigned long, mp_compact_deferred);
+static DEFINE_PER_CPU(unsigned long, mp_swap_fg_boosted);
+static DEFINE_PER_CPU(unsigned long, mp_swap_bg_clamped);
+static DEFINE_PER_CPU(unsigned long, mp_slab_shielded);
+static DEFINE_PER_CPU(unsigned long, mp_fg_switches);
 
 static void mp_apply_profile(const struct pc_profile_data *cfg)
 {
@@ -48,6 +58,9 @@ static void mp_apply_profile(const struct pc_profile_data *cfg)
 	WRITE_ONCE(touch_ttl_boost_ms, cfg->mp_touch_ttl_boost_ms);
 	WRITE_ONCE(fg_chain_depth,
 		   min_t(unsigned int, cfg->mp_fg_chain_depth, MP_FG_CHAIN_MAX));
+	WRITE_ONCE(fg_swap_cluster,
+		   min_t(unsigned int, cfg->mp_fg_swap_cluster,
+			 MP_SWAP_CLUSTER_MAX));
 	if (cfg->mp_zram_comp) {
 		mutex_lock(&mp_zram_lock);
 		strlcpy(zram_comp_algo, cfg->mp_zram_comp, sizeof(zram_comp_algo));
@@ -119,6 +132,7 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 	strlcpy(fg_chain[pos], task->comm, MP_FG_COMM_LEN);
 	smp_wmb();
 	WRITE_ONCE(fg_chain_pos, (pos + 1) % MP_FG_CHAIN_MAX);
+	raw_cpu_inc(mp_fg_switches);
 
 out_release:
 	atomic_set_release(&fg_chain_busy, 0);
@@ -216,22 +230,116 @@ bool pulsecore_mempulse_allow_proactive_compact(void)
 }
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_allow_proactive_compact);
 
+/*
+ * SwapFlow: task-aware ZRAM swap-in readahead cluster sizing (mm/swap_state.c).
+ * - Foreground, recent multitasking-chain, launching, or BinderPulse tasks get
+ *   batched swap-in (fg_swap_cluster, e.g. 4-8 pages/fault) for snappy app
+ *   resumes even when vm.page-cluster=0.
+ * - Background tasks get clamped to 0 (single-page fault) under interaction or
+ *   memory pressure so ZRAM decompression and RAM stay dedicated to active apps.
+ */
+unsigned int pulsecore_mempulse_swap_cluster(struct task_struct *task,
+					     unsigned int base_cluster)
+{
+	bool is_fg = false;
+	bool is_bg = false;
+
+	if (!pc_running() || !atomic_read(&mp_enabled) ||
+	    !READ_ONCE(swapflow_enabled) || !task)
+		return base_cluster;
+
+	if (task->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
+		return base_cluster;
+
+	if (pulsecore_binderpulse_is_boosted(task) ||
+	    mp_task_in_fg_chain(task->comm)) {
+		is_fg = true;
+	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
+		   task_nice(task) >= 5) {
+		is_bg = true;
+	} else if (likely(task->signal)) {
+		short adj = READ_ONCE(task->signal->oom_score_adj);
+
+		if (adj <= 100)
+			is_fg = true;
+		else if (adj > 200)
+			is_bg = true;
+	}
+
+	if (is_fg && !pulsecore_guard_is_degraded()) {
+		unsigned int target = min_t(unsigned int,
+					    READ_ONCE(fg_swap_cluster),
+					    MP_SWAP_CLUSTER_MAX);
+
+		if (pulsecore_guard_boost_scale() < PC_FP_ONE && target > 1)
+			target = 1;
+		if (target > base_cluster) {
+			raw_cpu_inc(mp_swap_fg_boosted);
+			return target;
+		}
+		return base_cluster;
+	}
+
+	if (is_bg && base_cluster > 0 &&
+	    (pulsecore_framepulse_boost_active() ||
+	     pulsecore_memsched_pressure() >= 128 ||
+	     pulsecore_profile() == PC_PROFILE_BATTERY)) {
+		raw_cpu_inc(mp_swap_bg_clamped);
+		return 0;
+	}
+
+	return base_cluster;
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_swap_cluster);
+
+/*
+ * SlabShield: multitasking VFS dentry/inode cache preservation (mm/vmscan.c).
+ * Only called for I/O-backed shrinkers (shrinker->seeks > 0). Never interferes
+ * with emergency reclaim (priority < 6) or PulseGuard degraded mode so OOM
+ * safety is untouched; halves gentle background slab eviction during active
+ * touch/launch or mild pressure so recent apps keep hot file metadata in RAM.
+ */
+unsigned long long pulsecore_mempulse_scale_slab_scan(unsigned long long delta,
+						      int priority)
+{
+	if (!pc_running() || !atomic_read(&mp_enabled) ||
+	    !READ_ONCE(slabshield_enabled) || delta <= 1 || priority < 6)
+		return delta;
+
+	if (pulsecore_guard_boost_scale() < PC_FP_ONE)
+		return delta;
+
+	if (pulsecore_framepulse_boost_active() ||
+	    pulsecore_memsched_pressure() < 512) {
+		raw_cpu_inc(mp_slab_shielded);
+		return max_t(unsigned long long, delta >> 1, 1ULL);
+	}
+
+	return delta;
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_scale_slab_scan);
+
 int mp_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long oom_prot = 0, cdef = 0;
+	unsigned long oom_prot = 0, cdef = 0, sw_fg = 0, sw_bg = 0;
+	unsigned long slab = 0, switches = 0;
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
 		oom_prot += per_cpu(mp_oom_protections, cpu);
 		cdef += per_cpu(mp_compact_deferred, cpu);
+		sw_fg += per_cpu(mp_swap_fg_boosted, cpu);
+		sw_bg += per_cpu(mp_swap_bg_clamped, cpu);
+		slab += per_cpu(mp_slab_shielded, cpu);
+		switches += per_cpu(mp_fg_switches, cpu);
 	}
 
 	return scnprintf(buf, size,
-			 "mp_enabled=%d\nmp_mglru_ttl_ms=%u\nmp_swappiness=%d\nmp_oom_protections=%lu\nmp_compact_deferred=%lu\n",
+			 "mp_enabled=%d\nmp_mglru_ttl_ms=%u\nmp_swappiness=%d\nmp_oom_protections=%lu\nmp_compact_deferred=%lu\nmp_swap_fg=%lu\nmp_swap_bg=%lu\nmp_slab_shielded=%lu\nmp_fg_switches=%lu\n",
 			 atomic_read(&mp_enabled),
 			 pulsecore_mempulse_mglru_ttl_ms(READ_ONCE(mglru_min_ttl_ms)),
 			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
-			 oom_prot, cdef);
+			 oom_prot, cdef, sw_fg, sw_bg, slab, switches);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -291,6 +399,9 @@ MP_UINT_RW(mglru_min_ttl_ms, mglru_min_ttl_ms, MP_MGLRU_TTL_MAX_MS)
 MP_UINT_RW(touch_ttl_boost_ms, touch_ttl_boost_ms, 2000)
 MP_UINT_RW(fg_chain_depth, fg_chain_depth, MP_FG_CHAIN_MAX)
 MP_UINT_RW(compact_gate, compact_gate, 1)
+MP_UINT_RW(swapflow_enabled, swapflow_enabled, 1)
+MP_UINT_RW(fg_swap_cluster, fg_swap_cluster, MP_SWAP_CLUSTER_MAX)
+MP_UINT_RW(slabshield_enabled, slabshield_enabled, 1)
 
 static ssize_t zram_comp_algo_show(struct kobject *k, struct kobj_attribute *a,
 				   char *buf)
@@ -354,22 +465,28 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
 	unsigned long ram_mb = ((u64)pc_totalram_pages() << (PAGE_SHIFT - 10)) >> 10;
-	unsigned long oom_prot = 0, cdef = 0;
+	unsigned long oom_prot = 0, cdef = 0, sw_fg = 0, sw_bg = 0;
+	unsigned long slab = 0, switches = 0;
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
 		oom_prot += per_cpu(mp_oom_protections, cpu);
 		cdef += per_cpu(mp_compact_deferred, cpu);
+		sw_fg += per_cpu(mp_swap_fg_boosted, cpu);
+		sw_bg += per_cpu(mp_swap_bg_clamped, cpu);
+		slab += per_cpu(mp_slab_shielded, cpu);
+		switches += per_cpu(mp_fg_switches, cpu);
 	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u touch_boost_ms=%u fg_chain_depth=%u oom_protections=%lu compact_deferred=%lu\n",
+			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u touch_boost_ms=%u fg_chain_depth=%u fg_swap_cluster=%u oom_protections=%lu compact_deferred=%lu swap_fg=%lu swap_bg=%lu slab_shielded=%lu fg_switches=%lu\n",
 			 ram_mb,
 			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
 			 READ_ONCE(mglru_min_ttl_ms),
 			 READ_ONCE(touch_ttl_boost_ms),
 			 READ_ONCE(fg_chain_depth),
-			 oom_prot, cdef);
+			 READ_ONCE(fg_swap_cluster),
+			 oom_prot, cdef, sw_fg, sw_bg, slab, switches);
 }
 static struct kobj_attribute mp_attr_stats = __ATTR_RO(stats);
 
@@ -380,6 +497,9 @@ static struct attribute *mp_attrs[] = {
 	&mp_attr_touch_ttl_boost_ms.attr,
 	&mp_attr_fg_chain_depth.attr,
 	&mp_attr_compact_gate.attr,
+	&mp_attr_swapflow_enabled.attr,
+	&mp_attr_fg_swap_cluster.attr,
+	&mp_attr_slabshield_enabled.attr,
 	&mp_attr_zram_comp.attr,
 	&mp_attr_fg_chain.attr,
 	&mp_attr_stats.attr,
