@@ -372,12 +372,15 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 	sg_cpu->bw_dl = cpu_bw_dl(rq);
 
 	util = schedutil_cpu_util(sg_cpu->cpu, util, max, FREQUENCY_UTIL, NULL);
-#ifdef CONFIG_PULSECORE_FRAMEPULSE
+#if defined(CONFIG_PULSECORE_FRAMEPULSE) || defined(CONFIG_PULSECORE_BINDERPULSE)
 	if (rq->cfs.h_nr_running > 0) {
-		unsigned int fp_floor = pulsecore_framepulse_util_floor();
+		unsigned int pc_floor = pulsecore_framepulse_util_floor();
+		unsigned int bp_floor = pulsecore_binderpulse_util_floor(rq->curr);
 
-		if (fp_floor) {
-			unsigned long floor_util = (max * fp_floor) >> 10;
+		if (bp_floor > pc_floor)
+			pc_floor = bp_floor;
+		if (pc_floor) {
+			unsigned long floor_util = (max * pc_floor) >> 10;
 
 			if (util < floor_util)
 				util = floor_util;

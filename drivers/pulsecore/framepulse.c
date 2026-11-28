@@ -1,45 +1,58 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * FramePulse (v0.5.0): thermal-coupled touch/scroll micro-boosts for schedutil
- * CPU utilization, simple_ondemand devfreq floor, and cpuidle exit-latency cap.
- *
- * PulseLink: automatically scales boost floors by ThermFlow thermal headroom
- * (0..1024) when thermal_derate=1, so touch boosts never fight thermal limits.
- *
- * No kernel timers, no wakelocks: boost windows use wrap-safe jiffies stamps
- * initialized at framepulse_init() and expire lazily on consumer hot paths.
+ * FramePulse + LaunchPulse (v0.6.0):
+ * - Touch/scroll micro-boosts for schedutil, simple_ondemand devfreq, cpuidle.
+ * - LaunchPulse: zero-daemon cold app-launch detector (Zygote/USAP fork within
+ *   600 ms of a touch event) driving an elevated launch boost + CASS big-core
+ *   placement for the newly spawned app.
+ * - PulseLink + PulseGuard: all boost floors scale smoothly by ThermFlow
+ *   headroom x PulseGuard stability scale (0..1024).
  */
 #define pr_fmt(fmt) "framepulse: " fmt
 
 #include <linux/module.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/jiffies.h>
 #include <linux/atomic.h>
 #include <linux/sysfs.h>
+#include <linux/string.h>
 #include <linux/percpu.h>
 #include <uapi/linux/input-event-codes.h>
 #include "pulsecore_internal.h"
 
+#define FP_LAUNCH_TOUCH_CORR_MS	600U	/* max touch->zygote fork delay */
+
 static atomic_t fp_enabled		= ATOMIC_INIT(1);
 static atomic_t fp_thermal_derate	= ATOMIC_INIT(1);
+static atomic_t fp_launch_enabled	= ATOMIC_INIT(1);
 static unsigned int input_boost_ms	= 85;
 static unsigned int scroll_boost_ms	= 110;
-static unsigned int util_clamp_min	= 256;	/* per-1024 of cluster capacity */
+static unsigned int launch_boost_ms	= 450;
+static unsigned int util_clamp_min	= 256;	/* per-1024 touch util floor */
+static unsigned int launch_util_min	= 460;	/* per-1024 launch util floor */
+static unsigned int launch_cass_uclamp	= 560;	/* CASS virtual uclamp.min */
 static unsigned int devfreq_floor_pct	= 35;	/* percent of [min..max] */
-static unsigned int idle_latency_cap_us	= 300;	/* max cpuidle exit latency while boosting */
+static unsigned int idle_latency_cap_us	= 300;	/* max cpuidle exit latency */
 
-/* Wrap-safe jiffies stamps (written from input IRQ/softirq, read lock-free). */
+/* Wrap-safe jiffies stamps (written lock-free, read lock-free). */
 static unsigned long fp_boost_until_jiffies;
+static unsigned long fp_launch_until_jiffies;
 static unsigned long fp_last_touch_jiffies;
 static atomic_t fp_has_touched		= ATOMIC_INIT(0);
+static atomic_t fp_launch_pid		= ATOMIC_INIT(0);
 
 static DEFINE_PER_CPU(unsigned long, fp_boost_events);
+static DEFINE_PER_CPU(unsigned long, fp_launch_events);
 
 static void fp_apply_profile(const struct pc_profile_data *cfg)
 {
 	WRITE_ONCE(input_boost_ms, cfg->fp_input_boost_ms);
 	WRITE_ONCE(scroll_boost_ms, cfg->fp_scroll_boost_ms);
+	WRITE_ONCE(launch_boost_ms, cfg->fp_launch_boost_ms);
 	WRITE_ONCE(util_clamp_min, cfg->fp_util_clamp_min);
+	WRITE_ONCE(launch_util_min, cfg->fp_launch_util_min);
+	WRITE_ONCE(launch_cass_uclamp, cfg->fp_launch_cass_uclamp);
 	WRITE_ONCE(devfreq_floor_pct, cfg->fp_devfreq_floor_pct);
 	WRITE_ONCE(idle_latency_cap_us, cfg->fp_idle_latency_cap_us);
 	atomic_set(&fp_thermal_derate, cfg->fp_thermal_derate ? 1 : 0);
@@ -59,19 +72,16 @@ static inline void fp_arm_window(unsigned int ms)
 	if (first)
 		atomic_set(&fp_has_touched, 1);
 
-	/* Count a new boost window when transitioning from idle -> active. */
 	if (first || !time_before(now, prev_until))
 		raw_cpu_inc(fp_boost_events);
 
-	/* Extend the boost window forward (always write on first touch or expiry). */
 	if (first || !time_before(now, prev_until) || time_after(until, prev_until))
 		WRITE_ONCE(fp_boost_until_jiffies, until);
 }
 
 /*
  * Called from drivers/input/input.c:input_handle_event().
- * Filters strictly to real touchscreen & interactive physical keys so
- * accelerometers, gyroscopes, hall/proximity sensors never wake-boost CPUs.
+ * Filters strictly to real touchscreen & interactive physical keys.
  */
 void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 				      int value)
@@ -106,10 +116,65 @@ void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_input_event);
 
+/*
+ * LaunchPulse: called from kernel/sched/core.c:wake_up_new_task().
+ * Detects cold Android app launches when zygote/zygote64/usap* spawns a child
+ * within FP_LAUNCH_TOUCH_CORR_MS of a real touch event.
+ */
+void pulsecore_framepulse_on_fork(struct task_struct *parent,
+				  struct task_struct *child)
+{
+	unsigned long now, last_touch, until;
+	unsigned int ms;
+
+	if (!pc_running() || !atomic_read(&fp_enabled) ||
+	    !atomic_read(&fp_launch_enabled) || !parent || !child)
+		return;
+	if (!atomic_read(&fp_has_touched))
+		return;
+	if (pulsecore_guard_is_degraded())
+		return;
+
+	/* Fast first-byte filter before strncmp. */
+	if (parent->comm[0] != 'z' && parent->comm[0] != 'u')
+		return;
+	if (strncmp(parent->comm, "zygote", 6) &&
+	    strncmp(parent->comm, "usap", 4))
+		return;
+
+	now = jiffies;
+	last_touch = READ_ONCE(fp_last_touch_jiffies);
+	if (!time_before(now, last_touch + msecs_to_jiffies(FP_LAUNCH_TOUCH_CORR_MS)))
+		return;
+
+	ms = READ_ONCE(launch_boost_ms);
+	if (!ms)
+		return;
+
+	until = now + msecs_to_jiffies(ms);
+	atomic_set(&fp_launch_pid, child->pid);
+	WRITE_ONCE(fp_launch_until_jiffies, until);
+	raw_cpu_inc(fp_launch_events);
+}
+EXPORT_SYMBOL_GPL(pulsecore_framepulse_on_fork);
+
+bool pulsecore_framepulse_launch_active(void)
+{
+	if (!pc_running() || !atomic_read(&fp_enabled) ||
+	    !atomic_read(&fp_launch_enabled))
+		return false;
+	if (!atomic_read(&fp_launch_pid))
+		return false;
+	return time_before(jiffies, READ_ONCE(fp_launch_until_jiffies));
+}
+EXPORT_SYMBOL_GPL(pulsecore_framepulse_launch_active);
+
 bool pulsecore_framepulse_boost_active(void)
 {
 	if (!pc_running() || !atomic_read(&fp_enabled))
 		return false;
+	if (pulsecore_framepulse_launch_active())
+		return true;
 	if (!atomic_read(&fp_has_touched))
 		return false;
 	return time_before(jiffies, READ_ONCE(fp_boost_until_jiffies));
@@ -118,19 +183,49 @@ EXPORT_SYMBOL_GPL(pulsecore_framepulse_boost_active);
 
 static inline unsigned int fp_apply_derate(unsigned int val)
 {
-	if (!val || !atomic_read(&fp_thermal_derate))
-		return val;
-	return (val * pulsecore_thermflow_headroom()) >> 10;
+	unsigned int gscale, headroom = PC_FP_ONE;
+
+	if (!val)
+		return 0;
+	gscale = pulsecore_guard_boost_scale();
+	if (!gscale)
+		return 0;
+	if (atomic_read(&fp_thermal_derate))
+		headroom = pulsecore_thermflow_headroom();
+	return (unsigned int)(((u64)val * headroom * gscale) >> 20);
 }
 
 /* Called by schedutil (sugov_get_util): per-1024 utilization floor; 0 = off. */
 unsigned int pulsecore_framepulse_util_floor(void)
 {
+	if (pulsecore_framepulse_launch_active())
+		return fp_apply_derate(max(READ_ONCE(util_clamp_min),
+					   READ_ONCE(launch_util_min)));
 	if (!pulsecore_framepulse_boost_active())
 		return 0;
 	return fp_apply_derate(READ_ONCE(util_clamp_min));
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_util_floor);
+
+/* Called by CASS (cass_best_cpu): steers newly launching app onto big cores. */
+unsigned int pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
+{
+	pid_t lpid;
+
+	if (!p || !pulsecore_framepulse_launch_active())
+		return 0;
+	if (p->flags & (PF_KTHREAD | PF_EXITING))
+		return 0;
+
+	lpid = (pid_t)atomic_read(&fp_launch_pid);
+	if (p->pid == lpid || p->tgid == lpid ||
+	    (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
+	     task_nice(p) < 5))
+		return fp_apply_derate(READ_ONCE(launch_cass_uclamp));
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pulsecore_framepulse_cass_uclamp_min);
 
 /* Called by simple_ondemand devfreq: percent of [min_freq..max_freq]; 0 = off. */
 unsigned int pulsecore_framepulse_devfreq_floor_pct(void)
@@ -146,7 +241,8 @@ unsigned int pulsecore_framepulse_idle_latency_cap_us(void)
 {
 	if (!pulsecore_framepulse_boost_active())
 		return 0;
-	/* When thermally saturated (headroom < 256), allow deep idle to cool down. */
+	if (pulsecore_guard_is_degraded())
+		return 0;
 	if (atomic_read(&fp_thermal_derate) &&
 	    pulsecore_thermflow_headroom() < 256U)
 		return 0;
@@ -156,17 +252,20 @@ EXPORT_SYMBOL_GPL(pulsecore_framepulse_idle_latency_cap_us);
 
 int fp_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long boosts = 0;
+	unsigned long boosts = 0, launches = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		boosts += per_cpu(fp_boost_events, cpu);
+		launches += per_cpu(fp_launch_events, cpu);
+	}
 
 	return scnprintf(buf, size,
-			 "fp_enabled=%d\nfp_active=%d\nfp_boosts=%lu\nfp_eff_util=%u\nfp_eff_devfreq=%u\n",
+			 "fp_enabled=%d\nfp_active=%d\nfp_launch_active=%d\nfp_boosts=%lu\nfp_launches=%lu\nfp_eff_util=%u\nfp_eff_devfreq=%u\n",
 			 atomic_read(&fp_enabled),
 			 pulsecore_framepulse_boost_active() ? 1 : 0,
-			 boosts,
+			 pulsecore_framepulse_launch_active() ? 1 : 0,
+			 boosts, launches,
 			 fp_apply_derate(READ_ONCE(util_clamp_min)),
 			 fp_apply_derate(READ_ONCE(devfreq_floor_pct)));
 }
@@ -206,6 +305,24 @@ static ssize_t thermal_derate_store(struct kobject *k, struct kobj_attribute *a,
 static struct kobj_attribute fp_attr_derate =
 	__ATTR(thermal_derate, 0644, thermal_derate_show, thermal_derate_store);
 
+static ssize_t launch_enabled_show(struct kobject *k, struct kobj_attribute *a,
+				   char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&fp_launch_enabled));
+}
+static ssize_t launch_enabled_store(struct kobject *k, struct kobj_attribute *a,
+				    const char *buf, size_t count)
+{
+	bool v;
+
+	if (kstrtobool(buf, &v))
+		return -EINVAL;
+	atomic_set(&fp_launch_enabled, v ? 1 : 0);
+	return count;
+}
+static struct kobj_attribute fp_attr_launch_en =
+	__ATTR(launch_enabled, 0644, launch_enabled_show, launch_enabled_store);
+
 static ssize_t boost_active_show(struct kobject *k, struct kobj_attribute *a,
 				 char *buf)
 {
@@ -228,22 +345,26 @@ static struct kobj_attribute fp_attr_age = __ATTR_RO(last_touch_age_ms);
 static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
-	unsigned long boosts = 0;
+	unsigned long boosts = 0, launches = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		boosts += per_cpu(fp_boost_events, cpu);
+		launches += per_cpu(fp_launch_events, cpu);
+	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "active=%d boost_events=%lu util_floor=%u eff_util=%u devfreq_pct=%u eff_devfreq=%u idle_cap_us=%u headroom=%u\n",
+			 "active=%d launch_active=%d boost_events=%lu launches=%lu util_floor=%u eff_util=%u devfreq_pct=%u eff_devfreq=%u idle_cap_us=%u headroom=%u guard=%u\n",
 			 pulsecore_framepulse_boost_active() ? 1 : 0,
-			 boosts,
+			 pulsecore_framepulse_launch_active() ? 1 : 0,
+			 boosts, launches,
 			 READ_ONCE(util_clamp_min),
 			 fp_apply_derate(READ_ONCE(util_clamp_min)),
 			 READ_ONCE(devfreq_floor_pct),
 			 fp_apply_derate(READ_ONCE(devfreq_floor_pct)),
 			 READ_ONCE(idle_latency_cap_us),
-			 pulsecore_thermflow_headroom());
+			 pulsecore_thermflow_headroom(),
+			 pulsecore_guard_boost_scale());
 }
 static struct kobj_attribute fp_attr_stats = __ATTR_RO(stats);
 
@@ -267,18 +388,25 @@ static struct kobj_attribute fp_attr_##_name = __ATTR(_name, 0644,	\
 
 FP_UINT_RW(input_boost_ms, input_boost_ms, 500)
 FP_UINT_RW(scroll_boost_ms, scroll_boost_ms, 500)
+FP_UINT_RW(launch_boost_ms, launch_boost_ms, 1500)
 FP_UINT_RW(util_clamp_min, util_clamp_min, 1024)
+FP_UINT_RW(launch_util_min, launch_util_min, 1024)
+FP_UINT_RW(launch_cass_uclamp, launch_cass_uclamp, 1024)
 FP_UINT_RW(devfreq_floor_pct, devfreq_floor_pct, 100)
 FP_UINT_RW(idle_latency_cap_us, idle_latency_cap_us, 10000)
 
 static struct attribute *fp_attrs[] = {
 	&fp_attr_enabled.attr,
 	&fp_attr_derate.attr,
+	&fp_attr_launch_en.attr,
 	&fp_attr_active.attr,
 	&fp_attr_age.attr,
 	&fp_attr_input_boost_ms.attr,
 	&fp_attr_scroll_boost_ms.attr,
+	&fp_attr_launch_boost_ms.attr,
 	&fp_attr_util_clamp_min.attr,
+	&fp_attr_launch_util_min.attr,
+	&fp_attr_launch_cass_uclamp.attr,
 	&fp_attr_devfreq_floor_pct.attr,
 	&fp_attr_idle_latency_cap_us.attr,
 	&fp_attr_stats.attr,
@@ -297,6 +425,7 @@ int __init framepulse_init(void)
 	int ret;
 
 	WRITE_ONCE(fp_boost_until_jiffies, jiffies);
+	WRITE_ONCE(fp_launch_until_jiffies, jiffies);
 	WRITE_ONCE(fp_last_touch_jiffies, jiffies);
 	pc_subsystems[PC_SUBSYS_FRAMEPULSE].apply_profile = fp_apply_profile;
 	ret = kobject_init_and_add(&pc_subsystems[PC_SUBSYS_FRAMEPULSE].kobj,

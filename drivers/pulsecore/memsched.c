@@ -1,14 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemSched (v0.5.0): RAM-tier & PSI memory-pressure coupled CFS scheduler aid.
+ * MemSched (v0.6.0): RAM-tier & PSI memory-pressure coupled CFS scheduler aid
+ * + soft big.LITTLE background little-core containment for CASS.
  *
- * Designed to coexist cleanly with BORE and uclamp:
- * - Scales ONLY vruntime delta (never mutates delta_exec / cgroup accounting).
- * - Discounts kswapd / PF_MEMALLOC reclaimers so memory recovery stays fast.
- * - Never penalizes general kernel threads (kworker, mmcqd, IRQ, f2fs).
- * - Classifies Android foreground vs background via oom_score_adj + nice/policy.
- * - Exports lock-free memory pressure (0..1024) for PulseLink / IOFlow.
- * - All hot-path operations are lock-free with per-CPU telemetry counters.
+ * - Coexists cleanly with BORE and uclamp (scales ONLY vruntime delta).
+ * - Discounts kswapd / PF_MEMALLOC (boosted to max 0.5x if PulseGuard degrades).
+ * - Treats BinderPulse-boosted IPC workers as transient foreground tasks.
+ * - Softly steers noisy background user tasks toward little cores in CASS when
+ *   interactive boost or memory pressure is active (keeping big cores clean).
  */
 #define pr_fmt(fmt) "memsched: " fmt
 
@@ -35,25 +34,19 @@ static const char * const tier_names[PC_TIER_MAX] = {
 
 struct ms_tier_cfg {
 	unsigned int burst_threshold_us;
-	unsigned int bg_burst_penalty;	/* per-1024 vruntime add when burst > thresh */
-	unsigned int bg_pressure_extra;	/* per-1024 vruntime add at max PSI pressure */
-	unsigned int reclaim_discount;	/* per-1024 vruntime discount for reclaim */
-	unsigned int pressure_decay_ms;	/* time to decay pressure from 1024 -> 0 */
+	unsigned int bg_burst_penalty;
+	unsigned int bg_pressure_extra;
+	unsigned int reclaim_discount;
+	unsigned int pressure_decay_ms;
 	bool protect_fg_preempt;
 };
 
-/*
- * Bounded multipliers so every runnable task guarantees forward progress:
- * - reclaim discount >= 0.5x (512/1024)
- * - background penalty <= 2.5x (2560/1024)
- */
 #define MS_PENALTY_MAX		2560U	/* 2.5x */
 #define MS_DISCOUNT_MIN		512U	/* 0.5x */
 #define MS_PRESSURE_STEP	64
 #define MS_DECAY_STEP		32
 
 static const struct ms_tier_cfg ms_tiers[PC_TIER_MAX] = {
-	/* burst_us  bg_pen  extra  discount  decay_ms  fg_shield */
 	[PC_TIER_2GB] = { 2500, 320, 320, 320, 1200, true  },
 	[PC_TIER_4GB] = { 3500, 224, 256, 256,  900, true  },
 	[PC_TIER_6GB] = { 5000, 144, 160, 192,  700, true  },
@@ -71,13 +64,14 @@ static unsigned int bg_pressure_extra	= 256;
 static unsigned int reclaim_discount	= 256;
 static unsigned int pressure_decay_ms	= 900;
 static unsigned int protect_fg_preempt	= 1;
+static unsigned int bg_little_contain	= 1;
 static unsigned int profile_penalty_scale = PC_FP_ONE;
 
-/* Lock-free per-CPU telemetry counters (zero cacheline bouncing in CFS). */
 static DEFINE_PER_CPU(unsigned long, ms_stat_penalized);
 static DEFINE_PER_CPU(unsigned long, ms_stat_discounted);
 static DEFINE_PER_CPU(unsigned long, ms_stat_shielded);
 static DEFINE_PER_CPU(unsigned long, ms_stat_memstalls);
+static DEFINE_PER_CPU(unsigned long, ms_stat_little_steers);
 
 static void ms_apply_tier(int tier)
 {
@@ -99,6 +93,7 @@ static void ms_apply_profile(const struct pc_profile_data *cfg)
 
 	WRITE_ONCE(profile_penalty_scale,
 		   clamp(cfg->ms_penalty_scale, 256U, 2048U));
+	WRITE_ONCE(bg_little_contain, cfg->ms_bg_little_contain ? 1U : 0U);
 	if (tier >= 0 && tier < PC_TIER_8GB)
 		WRITE_ONCE(protect_fg_preempt,
 			   cfg->ms_protect_fg_preempt ? 1U : 0U);
@@ -117,7 +112,6 @@ static int ms_detect_tier(void)
 	return PC_TIER_8GB;
 }
 
-/* ---- PSI hook: called from psi_memstall_enter() (preemptible context!) ---- */
 void pulsecore_memsched_on_memstall(void)
 {
 	int old, next;
@@ -137,10 +131,6 @@ void pulsecore_memsched_on_memstall(void)
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_on_memstall);
 
-/*
- * Lock-free lazy pressure decay. Advances ms_last_decay_jiffies atomically
- * via cmpxchg so concurrent CPUs never double-decay or underflow negative.
- */
 static int ms_pressure_now(void)
 {
 	int level = atomic_read(&ms_pressure_level);
@@ -152,7 +142,6 @@ static int ms_pressure_now(void)
 
 	now = jiffies;
 	last = (unsigned long)atomic_long_read(&ms_last_decay_jiffies);
-	/* 32 steps of 32 = 1024 over pressure_decay_ms. */
 	step_jiffies = msecs_to_jiffies(READ_ONCE(pressure_decay_ms) >> 5);
 	if (!step_jiffies)
 		step_jiffies = 1;
@@ -188,13 +177,10 @@ int pulsecore_memsched_pressure(void)
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_pressure);
 
-/*
- * Android-aware foreground classification (KMI-safe, lock-free).
- * Caller handles PF_KSWAPD / PF_MEMALLOC / PF_KTHREAD / PF_EXITING first.
- * Foreground = normal policy, nice < 5, and Android oom_score_adj <= 200.
- */
 static inline bool ms_user_task_is_fg(struct task_struct *t)
 {
+	if (pulsecore_binderpulse_is_boosted(t))
+		return true;
 	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
 		return false;
 	if (task_nice(t) >= 5)
@@ -209,9 +195,27 @@ static inline bool ms_user_task_is_fg(struct task_struct *t)
 }
 
 /*
- * ---- CFS hook 1: scale ONLY vruntime increment in update_curr() ----
- * Runs under rq->lock (atomic context). Never modifies delta_exec.
+ * Soft big.LITTLE containment hint for CASS (kernel/sched/cass.c).
+ * Steers background user tasks toward little cores while interactive boost
+ * or memory pressure is active so 2x A75 big cores stay clean for foreground.
  */
+bool pulsecore_memsched_task_prefer_little(struct task_struct *p)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled) ||
+	    !READ_ONCE(bg_little_contain) || !p)
+		return false;
+	if (p->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
+		return false;
+	if (ms_user_task_is_fg(p))
+		return false;
+	if (pulsecore_framepulse_boost_active() || ms_pressure_now() >= 128) {
+		raw_cpu_inc(ms_stat_little_steers);
+		return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_task_prefer_little);
+
 u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 				      u64 burst_ns)
 {
@@ -221,14 +225,14 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 
 	if (!pc_running() || !atomic_read(&ms_enabled) || !t || !vdelta)
 		return vdelta;
-
 	if (unlikely(t->flags & PF_EXITING))
 		return vdelta;
 
-	/* 1. Reclaimers (kswapd or direct-reclaim tasks): discount vruntime. */
+	/* 1. Reclaimers (kswapd / direct reclaim): discount vruntime (max 0.5x in degraded). */
 	if (unlikely(t->flags & (PF_KSWAPD | PF_MEMALLOC))) {
-		unsigned int disc = min(READ_ONCE(reclaim_discount),
-					PC_FP_ONE - MS_DISCOUNT_MIN);
+		unsigned int disc = pulsecore_guard_is_degraded() ?
+			(PC_FP_ONE - MS_DISCOUNT_MIN) :
+			min(READ_ONCE(reclaim_discount), PC_FP_ONE - MS_DISCOUNT_MIN);
 
 		if (!disc)
 			return vdelta;
@@ -238,11 +242,11 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 		return scaled ? scaled : 1;
 	}
 
-	/* 2. Never penalize general kernel threads (kworker, IO, IRQ, GPU). */
+	/* 2. Never penalize general kernel threads. */
 	if (t->flags & PF_KTHREAD)
 		return vdelta;
 
-	/* 3. Foreground userspace tasks run unpenalized and feed MemPulse fg chain. */
+	/* 3. Foreground + BinderPulse-boosted tasks run unpenalized. */
 	if (ms_user_task_is_fg(t)) {
 		if (likely(t->signal) &&
 		    READ_ONCE(t->signal->oom_score_adj) == 0)
@@ -250,7 +254,7 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 		return vdelta;
 	}
 
-	/* 4. Background userspace task: apply burst & PSI-pressure dampening. */
+	/* 4. Background user task: burst + PSI pressure dampening. */
 	if (burst_ns >= (u64)READ_ONCE(burst_threshold_us) * 1000ULL)
 		add_pen += READ_ONCE(bg_burst_penalty);
 
@@ -273,11 +277,6 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_scale_vruntime);
 
-/*
- * ---- CFS hook 2: wake-preemption shield in check_preempt_wakeup() ----
- * Prevents background userspace wakees from preempting a running foreground
- * task while memory pressure is elevated.
- */
 bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 				      struct task_struct *curr)
 {
@@ -285,7 +284,6 @@ bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 	    !READ_ONCE(protect_fg_preempt) || !wakee || !curr)
 		return true;
 
-	/* Never block kernel threads, reclaimers, or exiting tasks. */
 	if (wakee->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
 		return true;
 	if (curr->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
@@ -304,13 +302,18 @@ EXPORT_SYMBOL_GPL(pulsecore_memsched_allow_preempt);
 
 int ms_telemetry_snprint(char *buf, size_t size)
 {
+	unsigned long little = 0;
 	int t = atomic_read(&ms_tier);
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		little += per_cpu(ms_stat_little_steers, cpu);
 
 	return scnprintf(buf, size,
-			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\n",
+			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_little_steers=%lu\n",
 			 atomic_read(&ms_enabled),
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
-			 ms_pressure_now());
+			 ms_pressure_now(), little);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -372,11 +375,12 @@ MS_UINT_RW(bg_pressure_extra, bg_pressure_extra, 0, MS_PENALTY_MAX - PC_FP_ONE)
 MS_UINT_RW(reclaim_discount, reclaim_discount, 0, PC_FP_ONE - MS_DISCOUNT_MIN)
 MS_UINT_RW(pressure_decay_ms, pressure_decay_ms, 100, 10000)
 MS_UINT_RW(protect_fg_preempt, protect_fg_preempt, 0, 1)
+MS_UINT_RW(bg_little_contain, bg_little_contain, 0, 1)
 
 static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
-	unsigned long pen = 0, disc = 0, shield = 0, stalls = 0;
+	unsigned long pen = 0, disc = 0, shield = 0, stalls = 0, little = 0;
 	int t = atomic_read(&ms_tier);
 	int cpu;
 
@@ -385,17 +389,18 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 		disc += per_cpu(ms_stat_discounted, cpu);
 		shield += per_cpu(ms_stat_shielded, cpu);
 		stalls += per_cpu(ms_stat_memstalls, cpu);
+		little += per_cpu(ms_stat_little_steers, cpu);
 	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu memstalls=%lu\n",
+			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu memstalls=%lu\n",
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
 			 ms_pressure_now(),
 			 READ_ONCE(burst_threshold_us),
 			 READ_ONCE(bg_burst_penalty),
 			 READ_ONCE(bg_pressure_extra),
 			 READ_ONCE(reclaim_discount),
-			 pen, disc, shield, stalls);
+			 pen, disc, shield, little, stalls);
 }
 static struct kobj_attribute ms_attr_stats = __ATTR_RO(stats);
 
@@ -409,6 +414,7 @@ static struct attribute *ms_attrs[] = {
 	&ms_attr_reclaim_discount.attr,
 	&ms_attr_pressure_decay_ms.attr,
 	&ms_attr_protect_fg_preempt.attr,
+	&ms_attr_bg_little_contain.attr,
 	&ms_attr_stats.attr,
 	NULL,
 };

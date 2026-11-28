@@ -56,8 +56,10 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 	if (task->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
 		return max_pages;
 
-	if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
-	    task_nice(task) >= 5) {
+	if (pulsecore_binderpulse_is_boosted(task)) {
+		is_fg = true;
+	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
+		   task_nice(task) >= 5) {
 		is_bg = true;
 	} else if (likely(task->signal)) {
 		short adj = READ_ONCE(task->signal->oom_score_adj);
@@ -68,7 +70,9 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 			is_bg = true;
 	}
 
-	if (is_fg && pulsecore_framepulse_boost_active()) {
+	if (is_fg && !pulsecore_guard_is_degraded() &&
+	    (pulsecore_framepulse_boost_active() ||
+	     pulsecore_binderpulse_is_boosted(task))) {
 		unsigned int pct = READ_ONCE(fg_ra_boost_pct);
 		unsigned long ceil = READ_ONCE(max_ra_pages);
 

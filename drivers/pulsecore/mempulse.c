@@ -184,6 +184,9 @@ bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
 	if (prot)
 		raw_cpu_inc(mp_oom_protections);
 
+	/* Notify PulseGuard that an OOM evaluation occurred so health adapts. */
+	pulsecore_guard_note_oom();
+
 	return prot;
 }
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_task_is_protected);

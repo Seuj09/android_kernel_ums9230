@@ -7,6 +7,7 @@
  *  Copyright (C) 1991-2002  Linus Torvalds
  */
 #include "sched.h"
+#include <linux/pulsecore.h>
 
 #include <linux/nospec.h>
 
@@ -3395,6 +3396,9 @@ void wake_up_new_task(struct task_struct *p)
 	struct rq_flags rf;
 	struct rq *rq;
 
+#ifdef CONFIG_PULSECORE_FRAMEPULSE
+	pulsecore_framepulse_on_fork(current, p);
+#endif
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
 	p->state = TASK_RUNNING;
 #ifdef CONFIG_SMP

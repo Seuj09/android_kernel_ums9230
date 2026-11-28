@@ -68,6 +68,7 @@
 #include <linux/ratelimit.h>
 #include <linux/syscalls.h>
 #include <linux/task_work.h>
+#include <linux/pulsecore.h>
 #include <linux/android_vendor.h>
 
 #include <uapi/linux/sched/types.h>
@@ -595,6 +596,10 @@ static void binder_wakeup_thread_ilocked(struct binder_proc *proc,
 	assert_spin_locked(&proc->inner_lock);
 
 	if (thread) {
+#ifdef CONFIG_PULSECORE_BINDERPULSE
+		if (sync && thread->task)
+			pulsecore_binderpulse_on_sync(current, thread->task);
+#endif
 		if (sync)
 			wake_up_interruptible_sync(&thread->wait);
 		else

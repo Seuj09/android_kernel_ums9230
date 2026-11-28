@@ -139,6 +139,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	int this_cpu = raw_smp_processor_id();
 	unsigned long p_util, uc_min;
 	bool has_idle = false;
+#ifdef CONFIG_PULSECORE
+	bool pc_prefer_little = false;
+#endif
 	int cidx = 0, cpu;
 
 	/*
@@ -147,6 +150,16 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	 */
 	p_util = rt ? 0 : task_util_est(p);
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
+#ifdef CONFIG_PULSECORE
+	if (!rt) {
+		unsigned int pc_uc = pulsecore_cass_uclamp_min(p);
+
+		if (pc_uc > uc_min)
+			uc_min = pc_uc;
+		if (!uc_min)
+			pc_prefer_little = pulsecore_cass_prefer_little(p);
+	}
+#endif
 
 	/*
 	 * Find the best CPU to wake @p on. Although idle_get_state() requires
@@ -230,6 +243,12 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		/* Clamp the utilization to the minimum performance threshold */
 		if (curr->util < uc_min)
 			curr->util = uc_min;
+
+#ifdef CONFIG_PULSECORE
+		/* Soft big.LITTLE background containment: bias against big cores */
+		if (pc_prefer_little && curr->cap_max == SCHED_CAPACITY_SCALE)
+			curr->util += SCHED_CAPACITY_SCALE / 2;
+#endif
 
 		/*
 		 * Calculate the relative utilization for this CPU candidate

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0
-# PulseCore - kernel-level Android QoL subsystems
+# PulseCore - kernel-level Android QoL, performance & stability engine
 
 menuconfig PULSECORE
-	bool "PulseCore Android QoL subsystems"
+	bool "PulseCore Android QoL & Stability Engine"
 	default n
 	help
-	  Kernel-level quality-of-life subsystems for Android: thermal-aware
-	  charging (ThermFlow), low-RAM memory + scheduler tuning (MemPulse /
-	  MemSched), thermal-coupled touch frame boosts (FramePulse), and
-	  foreground-aware readahead acceleration (IOFlow).
+	  Closed-loop kernel QoL subsystems for Android: thermal-aware charging
+	  (ThermFlow), MGLRU/OOM tuning (MemPulse), PSI/CFS aid (MemSched),
+	  touch + app-launch boosts (FramePulse/LaunchPulse), foreground
+	  readahead (IOFlow), sync Binder IPC acceleration (BinderPulse), and
+	  self-healing stability supervision (PulseGuard).
 
 if PULSECORE
 
@@ -17,39 +18,53 @@ config PULSECORE_THERMFLOW
 	default y
 	help
 	  Lock-free thermal current ramp, hardware charge-bypass, thermal
-	  headroom reporting, and a configurable SOC cap with hysteresis via
-	  the power_supply class.
+	  headroom reporting, peak temp tracking, and SOC cap with hysteresis.
 
 config PULSECORE_MEMPULSE
 	bool "MemPulse: MGLRU/ZRAM/OOM memory tuning"
 	default y
 	help
-	  MGLRU working-set TTL (with touch-scroll boost), swappiness bias,
+	  MGLRU working-set TTL (with touch/launch boost), swappiness bias,
 	  zram algorithm preference, and post-badness foreground-chain OOM
 	  protection.
 
 config PULSECORE_MEMSCHED
-	bool "MemSched: low-RAM PSI/CFS scheduling aid"
+	bool "MemSched: low-RAM PSI/CFS aid & little-core containment"
 	depends on PULSECORE_MEMPULSE
 	default y
 	help
 	  RAM-tier aware background burst vruntime dampening, kswapd/reclaim
-	  discount, and foreground wake-preemption shielding coupled to PSI.
+	  discount, foreground wake-preemption shielding, and soft big.LITTLE
+	  background little-core containment in CASS.
 
 config PULSECORE_FRAMEPULSE
-	bool "FramePulse: thermal-coupled touch frame boost"
+	bool "FramePulse + LaunchPulse: touch & cold app-launch boosts"
 	default y
 	help
-	  Short CPU (schedutil), simple_ondemand devfreq, and cpuidle latency
-	  micro-boosts during touch/scroll windows, automatically derated by
-	  ThermFlow thermal headroom.
+	  Thermal- & guard-coupled touch/scroll and Zygote/USAP cold app-launch
+	  boosts for schedutil, simple_ondemand devfreq, cpuidle, and CASS.
 
 config PULSECORE_IOFLOW
 	bool "IOFlow: foreground-aware readahead accelerator"
 	default y
 	help
-	  Dynamically boosts sequential readahead windows for interactive
-	  foreground app launches and trims background readahead under memory
-	  pressure or active touch windows. Read-only hint; zero FS write risk.
+	  Boosts sequential readahead for foreground/launching/Binder-boosted
+	  tasks and trims background readahead under touch or memory pressure.
+
+config PULSECORE_BINDERPULSE
+	bool "BinderPulse: sync Binder IPC critical-path accelerator"
+	default y
+	help
+	  Zero-allocation lock-free boost for threads servicing synchronous
+	  Binder transactions from foreground apps (CASS big-core steering,
+	  schedutil util floor, MemSched foreground shield, IOFlow boost).
+
+config PULSECORE_PULSEGUARD
+	bool "PulseGuard: self-healing stability supervisor & panic blackbox"
+	default y
+	help
+	  Computes a lock-free stability health score from thermal headroom,
+	  PSI memory pressure, and OOM rate; automatically scales down or sheds
+	  boosts under severe stress and logs a compact blackbox on panic.
 
 endif # PULSECORE

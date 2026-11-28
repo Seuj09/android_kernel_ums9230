@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - internal shared types, profile table, cross-subsystem telemetry,
- * and subsystem lifecycle. Internal to drivers/pulsecore/.
+ * PulseCore (v0.6.0) - internal shared types, profile table, telemetry, and
+ * subsystem lifecycle. Internal to drivers/pulsecore/.
  */
 #ifndef _PULSECORE_INTERNAL_H
 #define _PULSECORE_INTERNAL_H
@@ -13,7 +13,6 @@
 #include <linux/mm.h>
 #include <linux/pulsecore.h>
 
-/* ---- Linux 4.xx / 5.0+ totalram_pages compat ---- */
 #if defined(totalram_pages)
 static inline unsigned long pc_totalram_pages(void)
 {
@@ -26,45 +25,48 @@ static inline unsigned long pc_totalram_pages(void)
 }
 #endif
 
-/* ---- fixed point: per-1024 multipliers, 64-bit safe shift math ---- */
 #define PC_FP_ONE		1024U
 #define pc_mul1024_u64(v, p)	(((u64)(v) * (u64)(p)) >> 10)
-
-/* MemPulse foreground-chain capacity (most recent N foreground comms). */
 #define MP_FG_CHAIN_MAX		4
 
-/* ---- profile parameter set applied live to every subsystem ---- */
 struct pc_profile_data {
-	/* ThermFlow: currents in uA */
+	/* ThermFlow */
 	unsigned int tf_max_current_ua;
 	unsigned int tf_throttle_current_ua;
 	unsigned int tf_bypass_current_ua;
-	bool tf_charge_cap;		/* enable SOC cap */
-	bool tf_hw_bypass;		/* engage hardware charge-bypass at cap */
+	bool tf_charge_cap;
+	bool tf_hw_bypass;
 	/* MemPulse */
 	int mp_swappiness_bias;
 	unsigned int mp_mglru_min_ttl_ms;
 	unsigned int mp_touch_ttl_boost_ms;
 	unsigned int mp_fg_chain_depth;
-	const char *mp_zram_comp;	/* "lz4kd" | "lzo-rle" | "zstd" */
+	const char *mp_zram_comp;
 	/* MemSched */
-	unsigned int ms_penalty_scale;	/* per-1024 scale on tier penalties */
+	unsigned int ms_penalty_scale;
 	bool ms_protect_fg_preempt;
-	/* FramePulse */
+	bool ms_bg_little_contain;
+	/* FramePulse + LaunchPulse */
 	unsigned int fp_input_boost_ms;
 	unsigned int fp_scroll_boost_ms;
-	unsigned int fp_util_clamp_min;		/* 0..1024 */
-	unsigned int fp_devfreq_floor_pct;	/* 0..100 */
-	unsigned int fp_idle_latency_cap_us;	/* 0 = no cap */
-	bool fp_thermal_derate;			/* scale boosts by ThermFlow headroom */
+	unsigned int fp_launch_boost_ms;
+	unsigned int fp_util_clamp_min;
+	unsigned int fp_launch_util_min;
+	unsigned int fp_launch_cass_uclamp;
+	unsigned int fp_devfreq_floor_pct;
+	unsigned int fp_idle_latency_cap_us;
+	bool fp_thermal_derate;
 	/* IOFlow */
-	unsigned int io_fg_ra_boost_pct;	/* 100..250% foreground readahead */
-	unsigned int io_bg_ra_cap_pct;		/* 25..100% background cap under load */
+	unsigned int io_fg_ra_boost_pct;
+	unsigned int io_bg_ra_cap_pct;
+	/* BinderPulse */
+	unsigned int bp_boost_ms;
+	unsigned int bp_util_floor;
+	unsigned int bp_cass_uclamp_min;
 };
 
 extern const struct pc_profile_data pc_profiles[PC_PROFILE_MAX];
 
-/* ---- shared subsystem registry ---- */
 struct pc_subsys_node {
 	const char *name;
 	struct kobject kobj;
@@ -73,15 +75,11 @@ struct pc_subsys_node {
 };
 
 extern struct pc_subsys_node pc_subsystems[PC_SUBSYS_MAX];
-extern struct kobject *pc_root_kobj;	/* /sys/kernel/pulsecore */
+extern struct kobject *pc_root_kobj;
 
-/* Core state read by all modules. */
 bool pc_running(void);
-
-/* Shared no-op release for statically embedded subsystem kobjects. */
 void pc_static_kobj_release(struct kobject *kobj);
 
-/* ---- Subsystem init/exit + telemetry snapshot helpers ---- */
 #ifdef CONFIG_PULSECORE_THERMFLOW
 int __init thermflow_init(void);
 void thermflow_exit(void);
@@ -132,6 +130,26 @@ int io_telemetry_snprint(char *buf, size_t size);
 static inline int __init ioflow_init(void) { return 0; }
 static inline void ioflow_exit(void) { }
 static inline int io_telemetry_snprint(char *buf, size_t size) { return 0; }
+#endif
+
+#ifdef CONFIG_PULSECORE_BINDERPULSE
+int __init binderpulse_init(void);
+void binderpulse_exit(void);
+int bp_telemetry_snprint(char *buf, size_t size);
+#else
+static inline int __init binderpulse_init(void) { return 0; }
+static inline void binderpulse_exit(void) { }
+static inline int bp_telemetry_snprint(char *buf, size_t size) { return 0; }
+#endif
+
+#ifdef CONFIG_PULSECORE_PULSEGUARD
+int __init pulseguard_init(void);
+void pulseguard_exit(void);
+int pg_telemetry_snprint(char *buf, size_t size);
+#else
+static inline int __init pulseguard_init(void) { return 0; }
+static inline void pulseguard_exit(void) { }
+static inline int pg_telemetry_snprint(char *buf, size_t size) { return 0; }
 #endif
 
 #endif /* _PULSECORE_INTERNAL_H */

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore core (v0.5.0): /sys/kernel/pulsecore/ registry, live 5-profile
- * state machine, late_initcall safe activation, and unified telemetry snapshot.
+ * PulseCore core (v0.6.0): /sys/kernel/pulsecore/ registry, live 5-profile
+ * state machine, unified CASS steering helpers, late_initcall safe activation,
+ * and unified telemetry snapshot across all 7 subsystems.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -13,20 +14,15 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("PulseCore");
-MODULE_DESCRIPTION("PulseCore kernel QoL core (v" PULSECORE_VERSION ")");
+MODULE_DESCRIPTION("PulseCore kernel QoL & stability engine (v" PULSECORE_VERSION ")");
 
 #define PC_ROOT_NAME	"pulsecore"
 
 struct kobject *pc_root_kobj;
-/* Stay dormant during early boot until late_initcall finishes registering all subsystems. */
+/* Stay dormant during early boot until late_initcall finishes all subsystem init. */
 static atomic_t pc_state_enabled = ATOMIC_INIT(0);
 static atomic_t pc_state_profile = ATOMIC_INIT(PC_PROFILE_BALANCED);
 
-/*
- * Tuned for mid/low-RAM Android devices (e.g. Unisoc UMS9230 / T606 with
- * 2xA75 + 6xA55, MGLRU, BORE, uclamp, schedutil, lz4kd ZRAM). Every field
- * here is propagated live whenever /sys/kernel/pulsecore/profile is written.
- */
 const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 	[PC_PROFILE_BALANCED] = {
 		.tf_max_current_ua	= 2000000,
@@ -39,38 +35,52 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_touch_ttl_boost_ms	= 500,
 		.mp_fg_chain_depth	= 3,
 		.mp_zram_comp		= "lz4kd",
-		.ms_penalty_scale	= 1024,		/* 1.0x tier default */
+		.ms_penalty_scale	= 1024,
 		.ms_protect_fg_preempt	= true,
+		.ms_bg_little_contain	= true,
 		.fp_input_boost_ms	= 85,
 		.fp_scroll_boost_ms	= 110,
-		.fp_util_clamp_min	= 256,		/* 25% of cluster cap */
+		.fp_launch_boost_ms	= 450,
+		.fp_util_clamp_min	= 256,
+		.fp_launch_util_min	= 460,
+		.fp_launch_cass_uclamp	= 560,
 		.fp_devfreq_floor_pct	= 35,
 		.fp_idle_latency_cap_us	= 300,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 150,
 		.io_bg_ra_cap_pct	= 60,
+		.bp_boost_ms		= 25,
+		.bp_util_floor		= 256,
+		.bp_cass_uclamp_min	= 520,
 	},
 	[PC_PROFILE_BATTERY] = {
 		.tf_max_current_ua	= 1500000,
 		.tf_throttle_current_ua	= 850000,
 		.tf_bypass_current_ua	= 1500000,
-		.tf_charge_cap		= true,		/* 80% cap */
+		.tf_charge_cap		= true,
 		.tf_hw_bypass		= false,
 		.mp_swappiness_bias	= -20,
 		.mp_mglru_min_ttl_ms	= 1000,
 		.mp_touch_ttl_boost_ms	= 250,
 		.mp_fg_chain_depth	= 2,
 		.mp_zram_comp		= "lzo-rle",
-		.ms_penalty_scale	= 1280,		/* 1.25x bg dampen */
+		.ms_penalty_scale	= 1280,
 		.ms_protect_fg_preempt	= true,
+		.ms_bg_little_contain	= true,
 		.fp_input_boost_ms	= 45,
 		.fp_scroll_boost_ms	= 60,
-		.fp_util_clamp_min	= 128,		/* 12.5% */
+		.fp_launch_boost_ms	= 250,
+		.fp_util_clamp_min	= 128,
+		.fp_launch_util_min	= 280,
+		.fp_launch_cass_uclamp	= 0,
 		.fp_devfreq_floor_pct	= 15,
-		.fp_idle_latency_cap_us	= 0,		/* allow deep idle */
+		.fp_idle_latency_cap_us	= 0,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 125,
 		.io_bg_ra_cap_pct	= 50,
+		.bp_boost_ms		= 15,
+		.bp_util_floor		= 160,
+		.bp_cass_uclamp_min	= 0,
 	},
 	[PC_PROFILE_SMOOTH] = {
 		.tf_max_current_ua	= 1900000,
@@ -85,21 +95,28 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1280,
 		.ms_protect_fg_preempt	= true,
+		.ms_bg_little_contain	= true,
 		.fp_input_boost_ms	= 130,
 		.fp_scroll_boost_ms	= 160,
-		.fp_util_clamp_min	= 410,		/* 40% */
+		.fp_launch_boost_ms	= 600,
+		.fp_util_clamp_min	= 410,
+		.fp_launch_util_min	= 614,
+		.fp_launch_cass_uclamp	= 640,
 		.fp_devfreq_floor_pct	= 55,
-		.fp_idle_latency_cap_us	= 150,		/* keep shallow WFI */
+		.fp_idle_latency_cap_us	= 150,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 200,
 		.io_bg_ra_cap_pct	= 50,
+		.bp_boost_ms		= 35,
+		.bp_util_floor		= 384,
+		.bp_cass_uclamp_min	= 600,
 	},
 	[PC_PROFILE_BYPASS] = {
 		.tf_max_current_ua	= 2000000,
 		.tf_throttle_current_ua	= 1000000,
 		.tf_bypass_current_ua	= 2000000,
-		.tf_charge_cap		= true,		/* 80% cap */
-		.tf_hw_bypass		= true,		/* 0 uA batt, USB powers sys */
+		.tf_charge_cap		= true,
+		.tf_hw_bypass		= true,
 		.mp_swappiness_bias	= 10,
 		.mp_mglru_min_ttl_ms	= 1500,
 		.mp_touch_ttl_boost_ms	= 500,
@@ -107,36 +124,50 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1152,
 		.ms_protect_fg_preempt	= true,
+		.ms_bg_little_contain	= true,
 		.fp_input_boost_ms	= 110,
 		.fp_scroll_boost_ms	= 140,
-		.fp_util_clamp_min	= 384,		/* 37.5% */
+		.fp_launch_boost_ms	= 500,
+		.fp_util_clamp_min	= 384,
+		.fp_launch_util_min	= 560,
+		.fp_launch_cass_uclamp	= 600,
 		.fp_devfreq_floor_pct	= 50,
 		.fp_idle_latency_cap_us	= 200,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 175,
 		.io_bg_ra_cap_pct	= 50,
+		.bp_boost_ms		= 30,
+		.bp_util_floor		= 320,
+		.bp_cass_uclamp_min	= 560,
 	},
 	[PC_PROFILE_GAMING] = {
 		.tf_max_current_ua	= 1800000,
 		.tf_throttle_current_ua	= 900000,
 		.tf_bypass_current_ua	= 2000000,
-		.tf_charge_cap		= true,		/* cap + bypass reduces heat */
+		.tf_charge_cap		= true,
 		.tf_hw_bypass		= true,
 		.mp_swappiness_bias	= 15,
 		.mp_mglru_min_ttl_ms	= 2000,
 		.mp_touch_ttl_boost_ms	= 750,
 		.mp_fg_chain_depth	= 4,
 		.mp_zram_comp		= "lz4kd",
-		.ms_penalty_scale	= 1408,		/* 1.375x bg dampen */
+		.ms_penalty_scale	= 1408,
 		.ms_protect_fg_preempt	= true,
+		.ms_bg_little_contain	= true,
 		.fp_input_boost_ms	= 150,
 		.fp_scroll_boost_ms	= 180,
-		.fp_util_clamp_min	= 512,		/* 50% (thermal-derated!) */
+		.fp_launch_boost_ms	= 650,
+		.fp_util_clamp_min	= 512,
+		.fp_launch_util_min	= 680,
+		.fp_launch_cass_uclamp	= 680,
 		.fp_devfreq_floor_pct	= 65,
 		.fp_idle_latency_cap_us	= 100,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 200,
 		.io_bg_ra_cap_pct	= 35,
+		.bp_boost_ms		= 40,
+		.bp_util_floor		= 410,
+		.bp_cass_uclamp_min	= 640,
 	},
 };
 
@@ -150,6 +181,8 @@ struct pc_subsys_node pc_subsystems[PC_SUBSYS_MAX] = {
 	[PC_SUBSYS_MEMSCHED]	= { .name = "sched" },
 	[PC_SUBSYS_FRAMEPULSE]	= { .name = "framepulse" },
 	[PC_SUBSYS_IOFLOW]	= { .name = "ioflow" },
+	[PC_SUBSYS_BINDERPULSE]	= { .name = "binder" },
+	[PC_SUBSYS_PULSEGUARD]	= { .name = "guard" },
 };
 
 void pc_static_kobj_release(struct kobject *kobj)
@@ -181,6 +214,31 @@ const char *pulsecore_profile_name(enum pulsecore_profile p)
 	return pc_profile_names[p];
 }
 EXPORT_SYMBOL_GPL(pulsecore_profile_name);
+
+/*
+ * Unified CASS virtual uclamp.min floor for critical-path wakes
+ * (BinderPulse sync IPC + LaunchPulse cold app launch).
+ */
+unsigned int pulsecore_cass_uclamp_min(struct task_struct *p)
+{
+	unsigned int bp_uc, fp_uc;
+
+	if (!pc_running() || !p)
+		return 0;
+
+	bp_uc = pulsecore_binderpulse_cass_uclamp_min(p);
+	fp_uc = pulsecore_framepulse_cass_uclamp_min(p);
+	return max(bp_uc, fp_uc);
+}
+EXPORT_SYMBOL_GPL(pulsecore_cass_uclamp_min);
+
+bool pulsecore_cass_prefer_little(struct task_struct *p)
+{
+	if (!pc_running() || !p)
+		return false;
+	return pulsecore_memsched_task_prefer_little(p);
+}
+EXPORT_SYMBOL_GPL(pulsecore_cass_prefer_little);
 
 static void pc_apply_profile_all(enum pulsecore_profile p)
 {
@@ -261,7 +319,7 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *a,
 			   char *buf)
 {
 	return scnprintf(buf, PAGE_SIZE,
-			"enabled=%d profile=%s version=%s subsys=%d%d%d%d%d\n",
+			"enabled=%d profile=%s version=%s subsys=%d%d%d%d%d%d%d\n",
 			pc_running() ? 1 : 0,
 			pulsecore_profile_name(pulsecore_profile()),
 			PULSECORE_VERSION,
@@ -269,13 +327,11 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *a,
 			pc_subsystems[PC_SUBSYS_MEMPULSE].registered ? 1 : 0,
 			pc_subsystems[PC_SUBSYS_MEMSCHED].registered ? 1 : 0,
 			pc_subsystems[PC_SUBSYS_FRAMEPULSE].registered ? 1 : 0,
-			pc_subsystems[PC_SUBSYS_IOFLOW].registered ? 1 : 0);
+			pc_subsystems[PC_SUBSYS_IOFLOW].registered ? 1 : 0,
+			pc_subsystems[PC_SUBSYS_BINDERPULSE].registered ? 1 : 0,
+			pc_subsystems[PC_SUBSYS_PULSEGUARD].registered ? 1 : 0);
 }
 
-/*
- * Unified single-read telemetry snapshot across all 5 subsystems.
- * Used by KernelSU WebUI and adb scripts to poll live state in one syscall.
- */
 static ssize_t telemetry_show(struct kobject *kobj, struct kobj_attribute *a,
 			      char *buf)
 {
@@ -291,6 +347,8 @@ static ssize_t telemetry_show(struct kobject *kobj, struct kobj_attribute *a,
 	len += ms_telemetry_snprint(buf + len, PAGE_SIZE - len);
 	len += fp_telemetry_snprint(buf + len, PAGE_SIZE - len);
 	len += io_telemetry_snprint(buf + len, PAGE_SIZE - len);
+	len += bp_telemetry_snprint(buf + len, PAGE_SIZE - len);
+	len += pg_telemetry_snprint(buf + len, PAGE_SIZE - len);
 	return len;
 }
 
@@ -348,14 +406,26 @@ static int __init pulsecore_core_init(void)
 	if (ret)
 		goto err_io;
 
+	ret = binderpulse_init();
+	if (ret)
+		goto err_bp;
+
+	ret = pulseguard_init();
+	if (ret)
+		goto err_pg;
+
 	pc_apply_profile_all(pulsecore_profile());
 	smp_wmb();
 	atomic_set(&pc_state_enabled, 1);
 
-	pr_info("PulseCore %s loaded, profile=%s\n", PULSECORE_VERSION,
-		pulsecore_profile_name(pulsecore_profile()));
+	pr_info("PulseCore %s loaded (7 subsystems), profile=%s\n",
+		PULSECORE_VERSION, pulsecore_profile_name(pulsecore_profile()));
 	return 0;
 
+err_pg:
+	binderpulse_exit();
+err_bp:
+	ioflow_exit();
 err_io:
 	framepulse_exit();
 err_fp:
@@ -377,6 +447,8 @@ static void __exit pulsecore_core_exit(void)
 	atomic_set(&pc_state_enabled, 0);
 	smp_mb();
 
+	pulseguard_exit();
+	binderpulse_exit();
 	ioflow_exit();
 	framepulse_exit();
 	memsched_exit();
@@ -389,9 +461,5 @@ static void __exit pulsecore_core_exit(void)
 	}
 }
 
-/*
- * Run at late_initcall so platform power supplies, fuel gauges, devfreq,
- * cpufreq, and input drivers have all probed before PulseCore activates.
- */
 late_initcall(pulsecore_core_init);
 module_exit(pulsecore_core_exit);
