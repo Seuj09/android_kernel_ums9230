@@ -7,37 +7,49 @@ menuconfig PULSECORE
 	help
 	  Kernel-level quality-of-life subsystems for Android: thermal-aware
 	  charging (ThermFlow), low-RAM memory + scheduler tuning (MemPulse /
-	  MemSched) and touch-driven frame boosts (FramePulse).
+	  MemSched), thermal-coupled touch frame boosts (FramePulse), and
+	  foreground-aware readahead acceleration (IOFlow).
 
 if PULSECORE
 
 config PULSECORE_THERMFLOW
-	bool "ThermFlow: thermal-aware charging"
+	bool "ThermFlow: thermal-aware charging & bypass"
 	default y
 	help
-	  Smooth thermal current ramp, hardware charge-bypass and a
-	  configurable SOC cap with hysteresis via the power_supply class.
+	  Lock-free thermal current ramp, hardware charge-bypass, thermal
+	  headroom reporting, and a configurable SOC cap with hysteresis via
+	  the power_supply class.
 
 config PULSECORE_MEMPULSE
-	bool "MemPulse: MGLRU/ZRAM/PSI memory tuning"
+	bool "MemPulse: MGLRU/ZRAM/OOM memory tuning"
 	default y
 	help
-	  MGLRU working-set TTL, zstd/lzo-rle ZRAM preference and
-	  foreground-chain LMK protection hooks.
+	  MGLRU working-set TTL (with touch-scroll boost), swappiness bias,
+	  zram algorithm preference, and post-badness foreground-chain OOM
+	  protection.
 
 config PULSECORE_MEMSCHED
-	bool "MemSched: low-RAM CFS scheduling aid"
+	bool "MemSched: low-RAM PSI/CFS scheduling aid"
 	depends on PULSECORE_MEMPULSE
 	default y
 	help
-	  RAM-tier aware burst vruntime dampening, kswapd/reclaim discount
-	  and foreground preemption shielding for 2/4/6 GB devices.
+	  RAM-tier aware background burst vruntime dampening, kswapd/reclaim
+	  discount, and foreground wake-preemption shielding coupled to PSI.
 
 config PULSECORE_FRAMEPULSE
-	bool "FramePulse: touch-driven frame boost"
+	bool "FramePulse: thermal-coupled touch frame boost"
 	default y
 	help
-	  Short CPU and devfreq micro-boosts during touch/scroll windows with
-	  an aggressive idle down-rate limit.
+	  Short CPU (schedutil), simple_ondemand devfreq, and cpuidle latency
+	  micro-boosts during touch/scroll windows, automatically derated by
+	  ThermFlow thermal headroom.
+
+config PULSECORE_IOFLOW
+	bool "IOFlow: foreground-aware readahead accelerator"
+	default y
+	help
+	  Dynamically boosts sequential readahead windows for interactive
+	  foreground app launches and trims background readahead under memory
+	  pressure or active touch windows. Read-only hint; zero FS write risk.
 
 endif # PULSECORE

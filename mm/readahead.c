@@ -22,6 +22,7 @@
 #include <linux/mm_inline.h>
 #include <linux/blk-cgroup.h>
 #include <linux/fadvise.h>
+#include <linux/pulsecore.h>
 
 #include "internal.h"
 
@@ -395,6 +396,11 @@ ondemand_readahead(struct address_space *mapping,
 	 */
 	if (req_size > max_pages && bdi->io_pages > max_pages)
 		max_pages = min(req_size, bdi->io_pages);
+
+#ifdef CONFIG_PULSECORE_IOFLOW
+	max_pages = pulsecore_ioflow_adjust_ra(current, max_pages,
+					       bdi->io_pages);
+#endif
 
 	/*
 	 * start of file

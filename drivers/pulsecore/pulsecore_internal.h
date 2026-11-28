@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - internal shared types, profile table, and subsystem lifecycle.
- * Internal to drivers/pulsecore/, not exported to other kernel trees.
+ * PulseCore - internal shared types, profile table, cross-subsystem telemetry,
+ * and subsystem lifecycle. Internal to drivers/pulsecore/.
  */
 #ifndef _PULSECORE_INTERNAL_H
 #define _PULSECORE_INTERNAL_H
@@ -44,6 +44,7 @@ struct pc_profile_data {
 	/* MemPulse */
 	int mp_swappiness_bias;
 	unsigned int mp_mglru_min_ttl_ms;
+	unsigned int mp_touch_ttl_boost_ms;
 	unsigned int mp_fg_chain_depth;
 	const char *mp_zram_comp;	/* "lz4kd" | "lzo-rle" | "zstd" */
 	/* MemSched */
@@ -55,6 +56,10 @@ struct pc_profile_data {
 	unsigned int fp_util_clamp_min;		/* 0..1024 */
 	unsigned int fp_devfreq_floor_pct;	/* 0..100 */
 	unsigned int fp_idle_latency_cap_us;	/* 0 = no cap */
+	bool fp_thermal_derate;			/* scale boosts by ThermFlow headroom */
+	/* IOFlow */
+	unsigned int io_fg_ra_boost_pct;	/* 100..250% foreground readahead */
+	unsigned int io_bg_ra_cap_pct;		/* 25..100% background cap under load */
 };
 
 extern const struct pc_profile_data pc_profiles[PC_PROFILE_MAX];
@@ -76,39 +81,57 @@ bool pc_running(void);
 /* Shared no-op release for statically embedded subsystem kobjects. */
 void pc_static_kobj_release(struct kobject *kobj);
 
-/* Subsystem init/exit hooks (stubbed out cleanly when subsystem is disabled). */
+/* ---- Subsystem init/exit + telemetry snapshot helpers ---- */
 #ifdef CONFIG_PULSECORE_THERMFLOW
 int __init thermflow_init(void);
 void thermflow_exit(void);
+int tf_telemetry_snprint(char *buf, size_t size);
 #else
 static inline int __init thermflow_init(void) { return 0; }
 static inline void thermflow_exit(void) { }
+static inline int tf_telemetry_snprint(char *buf, size_t size) { return 0; }
 #endif
 
 #ifdef CONFIG_PULSECORE_MEMPULSE
 int __init mempulse_init(void);
 void mempulse_exit(void);
 bool mp_task_in_fg_chain(const char *comm);
+int mp_telemetry_snprint(char *buf, size_t size);
 #else
 static inline int __init mempulse_init(void) { return 0; }
 static inline void mempulse_exit(void) { }
 static inline bool mp_task_in_fg_chain(const char *comm) { return false; }
+static inline int mp_telemetry_snprint(char *buf, size_t size) { return 0; }
 #endif
 
 #ifdef CONFIG_PULSECORE_MEMSCHED
 int __init memsched_init(void);
 void memsched_exit(void);
+int ms_telemetry_snprint(char *buf, size_t size);
 #else
 static inline int __init memsched_init(void) { return 0; }
 static inline void memsched_exit(void) { }
+static inline int ms_telemetry_snprint(char *buf, size_t size) { return 0; }
 #endif
 
 #ifdef CONFIG_PULSECORE_FRAMEPULSE
 int __init framepulse_init(void);
 void framepulse_exit(void);
+int fp_telemetry_snprint(char *buf, size_t size);
 #else
 static inline int __init framepulse_init(void) { return 0; }
 static inline void framepulse_exit(void) { }
+static inline int fp_telemetry_snprint(char *buf, size_t size) { return 0; }
+#endif
+
+#ifdef CONFIG_PULSECORE_IOFLOW
+int __init ioflow_init(void);
+void ioflow_exit(void);
+int io_telemetry_snprint(char *buf, size_t size);
+#else
+static inline int __init ioflow_init(void) { return 0; }
+static inline void ioflow_exit(void) { }
+static inline int io_telemetry_snprint(char *buf, size_t size) { return 0; }
 #endif
 
 #endif /* _PULSECORE_INTERNAL_H */

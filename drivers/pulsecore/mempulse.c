@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemPulse: MGLRU working-set TTL, swappiness bias (wired to both MGLRU and
- * classic LRU), ZRAM compression preference, and foreground-chain OOM
- * protection.
+ * MemPulse (v0.5.0): MGLRU working-set TTL (with PulseLink touch-scroll boost),
+ * swappiness bias (wired to both MGLRU and classic LRU), ZRAM compression
+ * preference, and post-badness foreground-chain OOM protection.
  */
 #define pr_fmt(fmt) "mempulse: " fmt
 
@@ -10,21 +10,25 @@
 #include <linux/mm.h>
 #include <linux/swap.h>
 #include <linux/atomic.h>
+#include <linux/mutex.h>
 #include <linux/sysfs.h>
 #include <linux/string.h>
-#include <linux/spinlock.h>
 #include <linux/percpu.h>
 #include <linux/sched/signal.h>
 #include "pulsecore_internal.h"
 
-/* MGLRU doc: 1000-2000 ms kills thrash jank; > 3000 ms risks early OOMs. */
-#define MP_MGLRU_TTL_MAX_MS	5000
+/* MGLRU doc: 1000-2500 ms kills thrash jank; > 3000 ms risks early OOMs. */
+#define MP_MGLRU_TTL_MAX_MS	5000U
+#define MP_TOUCH_TTL_CAP_MS	3000U
 #define MP_FG_COMM_LEN		TASK_COMM_LEN
 
 static atomic_t mp_enabled		= ATOMIC_INIT(1);
 static int swappiness_bias;
 static unsigned int mglru_min_ttl_ms	= 1500;
+static unsigned int touch_ttl_boost_ms	= 500;
 static unsigned int fg_chain_depth	= 3;
+
+static DEFINE_MUTEX(mp_zram_lock);
 static char zram_comp_algo[16]		= "lz4kd";
 
 /* Deduplicated foreground-chain ring buffer (lock-free cmpxchg guard). */
@@ -38,10 +42,14 @@ static void mp_apply_profile(const struct pc_profile_data *cfg)
 {
 	WRITE_ONCE(swappiness_bias, cfg->mp_swappiness_bias);
 	WRITE_ONCE(mglru_min_ttl_ms, cfg->mp_mglru_min_ttl_ms);
+	WRITE_ONCE(touch_ttl_boost_ms, cfg->mp_touch_ttl_boost_ms);
 	WRITE_ONCE(fg_chain_depth,
 		   min_t(unsigned int, cfg->mp_fg_chain_depth, MP_FG_CHAIN_MAX));
-	if (cfg->mp_zram_comp)
+	if (cfg->mp_zram_comp) {
+		mutex_lock(&mp_zram_lock);
 		strlcpy(zram_comp_algo, cfg->mp_zram_comp, sizeof(zram_comp_algo));
+		mutex_unlock(&mp_zram_lock);
+	}
 }
 
 bool mp_task_in_fg_chain(const char *comm)
@@ -106,6 +114,7 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 
 	pos = READ_ONCE(fg_chain_pos);
 	strlcpy(fg_chain[pos], task->comm, MP_FG_COMM_LEN);
+	smp_wmb();
 	WRITE_ONCE(fg_chain_pos, (pos + 1) % MP_FG_CHAIN_MAX);
 
 out_release:
@@ -115,13 +124,24 @@ EXPORT_SYMBOL_GPL(pulsecore_mempulse_note_fg_task);
 
 /*
  * Wired into MGLRU lru_gen_age_node() in mm/vmscan.c.
- * Returns the configured TTL in ms when MemPulse is active, or fallback_ms.
+ * PulseLink: temporarily boosts working-set TTL while FramePulse touch/scroll
+ * window is active (capped <= MP_TOUCH_TTL_CAP_MS) to prevent mid-scroll jank.
  */
 unsigned int pulsecore_mempulse_mglru_ttl_ms(unsigned int fallback_ms)
 {
+	unsigned int ttl;
+
 	if (!pc_running() || !atomic_read(&mp_enabled))
 		return fallback_ms;
-	return READ_ONCE(mglru_min_ttl_ms);
+
+	ttl = READ_ONCE(mglru_min_ttl_ms);
+	if (pulsecore_framepulse_boost_active()) {
+		unsigned int extra = READ_ONCE(touch_ttl_boost_ms);
+
+		if (extra && ttl < MP_TOUCH_TTL_CAP_MS)
+			ttl = min(ttl + extra, MP_TOUCH_TTL_CAP_MS);
+	}
+	return ttl;
 }
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_mglru_ttl_ms);
 
@@ -140,7 +160,7 @@ int pulsecore_mempulse_effective_swappiness(int base)
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_effective_swappiness);
 
 /*
- * Wired into mm/oom_kill.c AFTER oom_badness().
+ * Wired into mm/oom_kill.c AFTER oom_badness() (runs in preemptible context).
  * Protects Android foreground/visible tasks (oom_score_adj <= 100) and
  * recently-active foreground-chain tasks from premature OOM selection.
  */
@@ -162,11 +182,27 @@ bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
 		prot = true;
 
 	if (prot)
-		this_cpu_inc(mp_oom_protections);
+		raw_cpu_inc(mp_oom_protections);
 
 	return prot;
 }
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_task_is_protected);
+
+int mp_telemetry_snprint(char *buf, size_t size)
+{
+	unsigned long oom_prot = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		oom_prot += per_cpu(mp_oom_protections, cpu);
+
+	return scnprintf(buf, size,
+			 "mp_enabled=%d\nmp_mglru_ttl_ms=%u\nmp_swappiness=%d\nmp_oom_protections=%lu\n",
+			 atomic_read(&mp_enabled),
+			 pulsecore_mempulse_mglru_ttl_ms(READ_ONCE(mglru_min_ttl_ms)),
+			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
+			 oom_prot);
+}
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
 {
@@ -222,12 +258,18 @@ static struct kobj_attribute mp_attr_swappiness_bias =
 	__ATTR(swappiness_bias, 0644, swappiness_bias_show, swappiness_bias_store);
 
 MP_UINT_RW(mglru_min_ttl_ms, mglru_min_ttl_ms, MP_MGLRU_TTL_MAX_MS)
+MP_UINT_RW(touch_ttl_boost_ms, touch_ttl_boost_ms, 2000)
 MP_UINT_RW(fg_chain_depth, fg_chain_depth, MP_FG_CHAIN_MAX)
 
 static ssize_t zram_comp_algo_show(struct kobject *k, struct kobj_attribute *a,
 				   char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%s\n", zram_comp_algo);
+	ssize_t ret;
+
+	mutex_lock(&mp_zram_lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%s\n", zram_comp_algo);
+	mutex_unlock(&mp_zram_lock);
+	return ret;
 }
 static ssize_t zram_comp_algo_store(struct kobject *k, struct kobj_attribute *a,
 				    const char *buf, size_t count)
@@ -242,7 +284,9 @@ static ssize_t zram_comp_algo_store(struct kobject *k, struct kobj_attribute *a,
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(valid); i++) {
 		if (!strcmp(tmp, valid[i])) {
+			mutex_lock(&mp_zram_lock);
 			strlcpy(zram_comp_algo, tmp, sizeof(zram_comp_algo));
+			mutex_unlock(&mp_zram_lock);
 			return count;
 		}
 	}
@@ -286,10 +330,11 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 		oom_prot += per_cpu(mp_oom_protections, cpu);
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u fg_chain_depth=%u oom_protections=%lu\n",
+			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u touch_boost_ms=%u fg_chain_depth=%u oom_protections=%lu\n",
 			 ram_mb,
 			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
 			 READ_ONCE(mglru_min_ttl_ms),
+			 READ_ONCE(touch_ttl_boost_ms),
 			 READ_ONCE(fg_chain_depth),
 			 oom_prot);
 }
@@ -299,6 +344,7 @@ static struct attribute *mp_attrs[] = {
 	&mp_attr_enabled.attr,
 	&mp_attr_swappiness_bias.attr,
 	&mp_attr_mglru_min_ttl_ms.attr,
+	&mp_attr_touch_ttl_boost_ms.attr,
 	&mp_attr_fg_chain_depth.attr,
 	&mp_attr_zram_comp.attr,
 	&mp_attr_fg_chain.attr,

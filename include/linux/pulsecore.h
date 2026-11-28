@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v0.4.0)
+ * PulseCore - public kernel hook API (v0.5.0)
  *
  * Zero-overhead no-op stubs are provided whenever PulseCore or an individual
  * subsystem is disabled, keeping core kernel hook sites clean and KMI-safe.
@@ -11,7 +11,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"0.4.1"
+#define PULSECORE_VERSION	"0.5.0"
 
 struct task_struct;
 struct power_supply;
@@ -19,13 +19,14 @@ union power_supply_propval;
 
 /*
  * Operational profiles. Sysfs accepts these names (echo > profile);
- * drivers/pulsecore/pulsecore_core.c propagates changes to all subsystems.
+ * drivers/pulsecore/pulsecore_core.c propagates changes live to all subsystems.
  */
 enum pulsecore_profile {
 	PC_PROFILE_BALANCED = 0,
 	PC_PROFILE_BATTERY,
 	PC_PROFILE_SMOOTH,
 	PC_PROFILE_BYPASS,
+	PC_PROFILE_GAMING,
 	PC_PROFILE_MAX,
 };
 
@@ -35,6 +36,7 @@ enum pulsecore_subsys {
 	PC_SUBSYS_MEMPULSE,
 	PC_SUBSYS_MEMSCHED,
 	PC_SUBSYS_FRAMEPULSE,
+	PC_SUBSYS_IOFLOW,
 	PC_SUBSYS_MAX,
 };
 
@@ -64,10 +66,10 @@ static inline int pulsecore_decidegc_to_mc(int decidegc)
 }
 #endif /* CONFIG_PULSECORE */
 
-/* ---- ThermFlow (power_supply hook) ---- */
+/* ---- ThermFlow (power_supply hook + thermal headroom) ---- */
 #ifdef CONFIG_PULSECORE_THERMFLOW
 /*
- * Filter a power_supply property write.
+ * Lock-free filter for power_supply_set_property().
  * Returns:
  *   0  -> leave @val untouched
  *   >0 -> use @out_val instead of @val
@@ -76,6 +78,8 @@ int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 				    int psp,
 				    const union power_supply_propval *val,
 				    union power_supply_propval *out_val);
+/* Thermal headroom in 0..1024 (1024 = cool, 0 = cutoff). */
+unsigned int pulsecore_thermflow_headroom(void);
 #else
 static inline int
 pulsecore_thermflow_filter_prop(struct power_supply *psy,
@@ -84,6 +88,10 @@ pulsecore_thermflow_filter_prop(struct power_supply *psy,
 				union power_supply_propval *out_val)
 {
 	return 0;
+}
+static inline unsigned int pulsecore_thermflow_headroom(void)
+{
+	return 1024;
 }
 #endif
 
@@ -112,16 +120,12 @@ static inline void pulsecore_mempulse_note_fg_task(struct task_struct *t) { }
 
 /* ---- MemSched (CFS / PSI hooks) ---- */
 #ifdef CONFIG_PULSECORE_MEMSCHED
-/*
- * Scale ONLY a task's vruntime increment (never delta_exec!).
- * Lock-free: READ_ONCE / atomic_t / per-CPU counters and >> 10 fixed-point math.
- * @burst_ns: current burst runtime (e.g. BORE burst_time or delta_exec).
- */
 u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 				      u64 burst_ns);
 bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 				      struct task_struct *curr);
 void pulsecore_memsched_on_memstall(void);
+int pulsecore_memsched_pressure(void);
 #else
 static inline u64 pulsecore_memsched_scale_vruntime(struct task_struct *t,
 						    u64 vdelta, u64 burst_ns)
@@ -134,9 +138,10 @@ static inline bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 	return true;
 }
 static inline void pulsecore_memsched_on_memstall(void) { }
+static inline int pulsecore_memsched_pressure(void) { return 0; }
 #endif
 
-/* ---- FramePulse (input / schedutil / devfreq / cpuidle hooks) ---- */
+/* ---- FramePulse (input / schedutil / simple_ondemand devfreq / cpuidle) ---- */
 #ifdef CONFIG_PULSECORE_FRAMEPULSE
 void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 				      int value);
@@ -157,6 +162,20 @@ static inline unsigned int pulsecore_framepulse_devfreq_floor_pct(void)
 static inline unsigned int pulsecore_framepulse_idle_latency_cap_us(void)
 {
 	return 0;
+}
+#endif
+
+/* ---- IOFlow (foreground-aware readahead accelerator) ---- */
+#ifdef CONFIG_PULSECORE_IOFLOW
+unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
+					 unsigned long max_pages,
+					 unsigned long io_pages);
+#else
+static inline unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
+						       unsigned long max_pages,
+						       unsigned long io_pages)
+{
+	return max_pages;
 }
 #endif
 

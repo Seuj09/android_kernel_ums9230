@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * ThermFlow: continuous thermal charge-current ramp, SOC cap with true
- * hysteresis, hardware charge-bypass, and GSI thermal-HAL resilience.
+ * ThermFlow (v0.5.0): continuous thermal charge-current ramp, SOC cap with
+ * true hysteresis, hardware charge-bypass, thermal headroom reporting for
+ * PulseLink (FramePulse derating), and peak temperature telemetry.
  *
  * Locking safety:
  *   pulsecore_thermflow_filter_prop() runs inside power_supply_set_property(),
@@ -9,6 +10,12 @@
  *   filter_prop() is 100% LOCK-FREE and NEVER calls get_property() or
  *   power_supply_get_by_name() synchronously. Battery temperature and SOC are
  *   refreshed asynchronously via power_supply_notifier + workqueue.
+ *
+ * Unisoc sc27xx-fgu compat:
+ *   sc27xx_fgu_get_property(CAPACITY) inspects val->intval as an input
+ *   selector (CM_BOOT_CAPACITY / CM_UI_CAPACITY) and returns capacity in
+ *   tenths of a percent (0..1000). We always zero-init val before querying
+ *   and normalize 0..1000 -> 0..100.
  */
 #define pr_fmt(fmt) "thermflow: " fmt
 
@@ -41,10 +48,12 @@ static atomic_t tf_bypass_req		= ATOMIC_INIT(0);	/* manual immediate bypass */
 static atomic_t tf_charge_cap_en	= ATOMIC_INIT(0);	/* profile/user SOC cap enable */
 static atomic_t tf_hw_bypass_en		= ATOMIC_INIT(0);	/* profile bypass-at-cap enable */
 static atomic_t tf_gsi_resilient	= ATOMIC_INIT(1);
+static atomic_t tf_active_wq		= ATOMIC_INIT(0);
 
 /* Cached battery telemetry updated asynchronously outside psy locks. */
 static atomic_t tf_metrics_valid	= ATOMIC_INIT(0);
 static atomic_t tf_state_temp_mc	= ATOMIC_INIT(25000);
+static atomic_t tf_peak_temp_mc		= ATOMIC_INIT(0);
 static atomic_t tf_state_soc		= ATOMIC_INIT(50);
 static atomic_t tf_state_current	= ATOMIC_INIT(0);
 static atomic_t tf_state_active		= ATOMIC_INIT(0);
@@ -74,6 +83,18 @@ static void tf_apply_profile(const struct pc_profile_data *cfg)
 	atomic_set(&tf_hw_bypass_en, cfg->tf_hw_bypass ? 1 : 0);
 }
 
+static void tf_record_temp_mc(int temp_mc)
+{
+	int old;
+
+	atomic_set(&tf_state_temp_mc, temp_mc);
+	do {
+		old = atomic_read(&tf_peak_temp_mc);
+		if (temp_mc <= old)
+			break;
+	} while (atomic_cmpxchg(&tf_peak_temp_mc, old, temp_mc) != old);
+}
+
 /*
  * Asynchronous worker: safely queries "battery" / "sc27xx-fgu" / "bms" in
  * process context, completely decoupled from any power_supply_set_property()
@@ -84,29 +105,48 @@ static void tf_poll_work_fn(struct work_struct *work)
 	static const char * const sources[] = {
 		"battery", "sc27xx-fgu", "bms",
 	};
-	union power_supply_propval t = { .intval = 250 };
-	union power_supply_propval c = { .intval = 50 };
 	bool got_temp = false, got_soc = false;
+	int temp_decidegc = 250;
+	int soc_pct = 50;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(sources) && (!got_temp || !got_soc); i++) {
 		struct power_supply *src = power_supply_get_by_name(sources[i]);
+		union power_supply_propval v;
 
 		if (!src)
 			continue;
-		if (!got_temp &&
-		    !power_supply_get_property(src, POWER_SUPPLY_PROP_TEMP, &t))
-			got_temp = true;
-		if (!got_soc &&
-		    !power_supply_get_property(src, POWER_SUPPLY_PROP_CAPACITY, &c))
-			got_soc = true;
+
+		if (!got_temp) {
+			v.intval = 0;
+			if (!power_supply_get_property(src, POWER_SUPPLY_PROP_TEMP, &v) &&
+			    v.intval > -400 && v.intval < 1200) {
+				temp_decidegc = v.intval;
+				got_temp = true;
+			}
+		}
+
+		if (!got_soc) {
+			/* Zero-init v.intval so sc27xx-fgu never sees CM_* sentinels. */
+			v.intval = 0;
+			if (!power_supply_get_property(src, POWER_SUPPLY_PROP_CAPACITY, &v)) {
+				int cap = v.intval;
+
+				/* Unisoc sc27xx-fgu reports tenths of a percent (0..1000). */
+				if (!strcmp(sources[i], "sc27xx-fgu") || cap > 100)
+					cap = DIV_ROUND_CLOSEST(cap, 10);
+				soc_pct = clamp(cap, 0, 100);
+				got_soc = true;
+			}
+		}
+
 		power_supply_put(src);
 	}
 
 	if (got_temp)
-		atomic_set(&tf_state_temp_mc, pulsecore_decidegc_to_mc(t.intval));
+		tf_record_temp_mc(pulsecore_decidegc_to_mc(temp_decidegc));
 	if (got_soc)
-		atomic_set(&tf_state_soc, clamp(c.intval, 0, 100));
+		atomic_set(&tf_state_soc, soc_pct);
 	if (got_temp || got_soc)
 		atomic_set(&tf_metrics_valid, 1);
 }
@@ -117,6 +157,9 @@ static void tf_schedule_refresh(void)
 {
 	unsigned long now = jiffies;
 	unsigned long last = READ_ONCE(tf_last_poll_jiffies);
+
+	if (!atomic_read(&tf_active_wq))
+		return;
 
 	if (time_after_eq(now, last + HZ)) {
 		WRITE_ONCE(tf_last_poll_jiffies, now);
@@ -145,6 +188,51 @@ static struct notifier_block tf_psy_nb = {
 	.notifier_call = tf_psy_notifier_cb,
 };
 static bool tf_nb_registered;
+
+/*
+ * PulseLink cross-subsystem helper: returns thermal headroom in 0..1024
+ * (1024 = cool, linearly derates down to 256 at temp_throttle_mc and 0 at
+ * temp_cutoff_mc). Lock-free, safe from any context (schedutil/devfreq).
+ */
+unsigned int pulsecore_thermflow_headroom(void)
+{
+	int temp_mc, start_mc, throttle_mc, cutoff_mc;
+
+	if (!pc_running() || !atomic_read(&tf_enabled) ||
+	    !atomic_read(&tf_metrics_valid))
+		return PC_FP_ONE;
+
+	temp_mc = atomic_read(&tf_state_temp_mc);
+	start_mc = READ_ONCE(temp_ramp_start_mc);
+	throttle_mc = READ_ONCE(temp_throttle_mc);
+	cutoff_mc = READ_ONCE(temp_cutoff_mc);
+
+	if (temp_mc <= start_mc)
+		return PC_FP_ONE;
+	if (temp_mc >= cutoff_mc)
+		return 0;
+
+	if (temp_mc < throttle_mc && throttle_mc > start_mc) {
+		/* Ramp 1024 -> 256 across [start_mc, throttle_mc]. */
+		u64 into = (u64)(temp_mc - start_mc);
+		u64 span = (u64)(throttle_mc - start_mc);
+		unsigned int drop = (unsigned int)div64_u64(768ULL * into, span);
+
+		return (drop < 768U) ? (PC_FP_ONE - drop) : 256U;
+	}
+
+	if (cutoff_mc > throttle_mc) {
+		/* Ramp 256 -> 0 across [throttle_mc, cutoff_mc]. */
+		u64 into = (u64)(temp_mc - throttle_mc);
+		u64 span = (u64)(cutoff_mc - throttle_mc);
+		unsigned int drop = (unsigned int)div64_u64(256ULL * into, span);
+
+		return (drop < 256U) ? (256U - drop) : 0U;
+	}
+
+	return 256U;
+}
+EXPORT_SYMBOL_GPL(pulsecore_thermflow_headroom);
 
 /*
  * Compute ThermFlow state and target charge-current limit (uA) from cached
@@ -290,6 +378,27 @@ int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 }
 EXPORT_SYMBOL_GPL(pulsecore_thermflow_filter_prop);
 
+int tf_telemetry_snprint(char *buf, size_t size)
+{
+	int st = atomic_read(&tf_state_active);
+
+	if (st < 0 || st >= TF_STATE_MAX)
+		st = TF_STATE_CHARGE;
+
+	return scnprintf(buf, size,
+			 "tf_enabled=%d\ntf_state=%s\ntf_temp_mc=%d\ntf_peak_temp_mc=%d\ntf_soc=%d\ntf_current_ua=%d\ntf_headroom=%u\ntf_bypass=%d\ntf_cap=%d\ntf_clamped=%lld\n",
+			 atomic_read(&tf_enabled),
+			 tf_state_names[st],
+			 atomic_read(&tf_state_temp_mc),
+			 atomic_read(&tf_peak_temp_mc),
+			 atomic_read(&tf_state_soc),
+			 atomic_read(&tf_state_current),
+			 pulsecore_thermflow_headroom(),
+			 atomic_read(&tf_bypass_req) || atomic_read(&tf_hw_bypass_en),
+			 atomic_read(&tf_charge_cap_en),
+			 (long long)atomic64_read(&tf_clamped_writes));
+}
+
 #define TF_UINT_RW(_name, _var, _max)					\
 static ssize_t _name##_show(struct kobject *k, struct kobj_attribute *a, \
 			    char *buf)					\
@@ -359,6 +468,31 @@ TF_UINT_RW(bypass_current_ua, bypass_current_ua, 10000000)
 TF_UINT_RW(charge_cap_pct, charge_cap_pct, 100)
 TF_UINT_RW(charge_resume_pct, charge_resume_pct, 99)
 
+static ssize_t peak_temp_mc_show(struct kobject *k, struct kobj_attribute *a,
+				 char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&tf_peak_temp_mc));
+}
+static ssize_t peak_temp_mc_store(struct kobject *k, struct kobj_attribute *a,
+				  const char *buf, size_t count)
+{
+	int v;
+
+	if (kstrtoint(buf, 0, &v) || v != 0)
+		return -EINVAL;
+	atomic_set(&tf_peak_temp_mc, atomic_read(&tf_state_temp_mc));
+	return count;
+}
+static struct kobj_attribute tf_attr_peak =
+	__ATTR(peak_temp_mc, 0644, peak_temp_mc_show, peak_temp_mc_store);
+
+static ssize_t thermal_headroom_show(struct kobject *k, struct kobj_attribute *a,
+				     char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", pulsecore_thermflow_headroom());
+}
+static struct kobj_attribute tf_attr_headroom = __ATTR_RO(thermal_headroom);
+
 static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
@@ -368,11 +502,13 @@ static ssize_t state_show(struct kobject *k, struct kobj_attribute *a,
 		st = TF_STATE_CHARGE;
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "%s temp_mc=%d soc=%d current_ua=%d cap=%d bypass=%d valid=%d clamped=%lld\n",
+			 "%s temp_mc=%d peak_mc=%d soc=%d current_ua=%d headroom=%u cap=%d bypass=%d valid=%d clamped=%lld\n",
 			 tf_state_names[st],
 			 atomic_read(&tf_state_temp_mc),
+			 atomic_read(&tf_peak_temp_mc),
 			 atomic_read(&tf_state_soc),
 			 atomic_read(&tf_state_current),
+			 pulsecore_thermflow_headroom(),
 			 atomic_read(&tf_charge_cap_en),
 			 atomic_read(&tf_bypass_req) || atomic_read(&tf_hw_bypass_en),
 			 atomic_read(&tf_metrics_valid),
@@ -394,6 +530,8 @@ static struct attribute *tf_attrs[] = {
 	&tf_attr_bypass_current_ua.attr,
 	&tf_attr_charge_cap_pct.attr,
 	&tf_attr_charge_resume_pct.attr,
+	&tf_attr_peak.attr,
+	&tf_attr_headroom.attr,
 	&tf_attr_state.attr,
 	NULL,
 };
@@ -418,6 +556,7 @@ int __init thermflow_init(void)
 		return ret;
 
 	pc_subsystems[PC_SUBSYS_THERMFLOW].registered = true;
+	atomic_set(&tf_active_wq, 1);
 	if (!power_supply_reg_notifier(&tf_psy_nb))
 		tf_nb_registered = true;
 	schedule_work(&tf_poll_work);
@@ -426,6 +565,7 @@ int __init thermflow_init(void)
 
 void thermflow_exit(void)
 {
+	atomic_set(&tf_active_wq, 0);
 	if (tf_nb_registered) {
 		power_supply_unreg_notifier(&tf_psy_nb);
 		tf_nb_registered = false;

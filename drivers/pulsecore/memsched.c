@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemSched: RAM-tier & PSI memory-pressure coupled CFS scheduler aid.
+ * MemSched (v0.5.0): RAM-tier & PSI memory-pressure coupled CFS scheduler aid.
  *
  * Designed to coexist cleanly with BORE and uclamp:
  * - Scales ONLY vruntime delta (never mutates delta_exec / cgroup accounting).
  * - Discounts kswapd / PF_MEMALLOC reclaimers so memory recovery stays fast.
  * - Never penalizes general kernel threads (kworker, mmcqd, IRQ, f2fs).
  * - Classifies Android foreground vs background via oom_score_adj + nice/policy.
+ * - Exports lock-free memory pressure (0..1024) for PulseLink / IOFlow.
  * - All hot-path operations are lock-free with per-CPU telemetry counters.
  */
 #define pr_fmt(fmt) "memsched: " fmt
@@ -116,7 +117,7 @@ static int ms_detect_tier(void)
 	return PC_TIER_8GB;
 }
 
-/* ---- PSI hook: called from psi_memstall_enter() ---- */
+/* ---- PSI hook: called from psi_memstall_enter() (preemptible context!) ---- */
 void pulsecore_memsched_on_memstall(void)
 {
 	int old, next;
@@ -125,7 +126,7 @@ void pulsecore_memsched_on_memstall(void)
 		return;
 
 	atomic_long_set(&ms_last_decay_jiffies, (long)jiffies);
-	this_cpu_inc(ms_stat_memstalls);
+	raw_cpu_inc(ms_stat_memstalls);
 
 	do {
 		old = atomic_read(&ms_pressure_level);
@@ -179,11 +180,18 @@ static int ms_pressure_now(void)
 	return atomic_read(&ms_pressure_level);
 }
 
+int pulsecore_memsched_pressure(void)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled))
+		return 0;
+	return ms_pressure_now();
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_pressure);
+
 /*
  * Android-aware foreground classification (KMI-safe, lock-free).
- * Caller handles PF_KSWAPD / PF_MEMALLOC / PF_KTHREAD before calling this.
- * Foreground = normal policy, nice < 5, and Android oom_score_adj <= 200
- * (top-app=0, visible=100, perceptible=200, core system daemons=0/-900).
+ * Caller handles PF_KSWAPD / PF_MEMALLOC / PF_KTHREAD / PF_EXITING first.
+ * Foreground = normal policy, nice < 5, and Android oom_score_adj <= 200.
  */
 static inline bool ms_user_task_is_fg(struct task_struct *t)
 {
@@ -194,7 +202,6 @@ static inline bool ms_user_task_is_fg(struct task_struct *t)
 	if (likely(t->signal)) {
 		short adj = READ_ONCE(t->signal->oom_score_adj);
 
-		/* Background services >= 500, cached apps >= 900. */
 		if (adj > 200)
 			return false;
 	}
@@ -203,7 +210,7 @@ static inline bool ms_user_task_is_fg(struct task_struct *t)
 
 /*
  * ---- CFS hook 1: scale ONLY vruntime increment in update_curr() ----
- * Never modifies delta_exec, keeping PELT and cgroup CPU accounting intact.
+ * Runs under rq->lock (atomic context). Never modifies delta_exec.
  */
 u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 				      u64 burst_ns)
@@ -215,6 +222,9 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 	if (!pc_running() || !atomic_read(&ms_enabled) || !t || !vdelta)
 		return vdelta;
 
+	if (unlikely(t->flags & PF_EXITING))
+		return vdelta;
+
 	/* 1. Reclaimers (kswapd or direct-reclaim tasks): discount vruntime. */
 	if (unlikely(t->flags & (PF_KSWAPD | PF_MEMALLOC))) {
 		unsigned int disc = min(READ_ONCE(reclaim_discount),
@@ -223,7 +233,7 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 		if (!disc)
 			return vdelta;
 		mult = PC_FP_ONE - disc;
-		this_cpu_inc(ms_stat_discounted);
+		raw_cpu_inc(ms_stat_discounted);
 		scaled = (vdelta * mult) >> 10;
 		return scaled ? scaled : 1;
 	}
@@ -257,7 +267,7 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 	if (mult <= PC_FP_ONE)
 		return vdelta;
 
-	this_cpu_inc(ms_stat_penalized);
+	raw_cpu_inc(ms_stat_penalized);
 	scaled = (vdelta * mult) >> 10;
 	return scaled ? scaled : 1;
 }
@@ -275,22 +285,33 @@ bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 	    !READ_ONCE(protect_fg_preempt) || !wakee || !curr)
 		return true;
 
-	/* Never block kernel threads or reclaimers from waking/preempting. */
-	if (wakee->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC))
+	/* Never block kernel threads, reclaimers, or exiting tasks. */
+	if (wakee->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
 		return true;
-	if (curr->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC))
+	if (curr->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
 		return true;
 
 	if (ms_user_task_is_fg(wakee) || !ms_user_task_is_fg(curr))
 		return true;
 
 	if (ms_pressure_now() >= (int)(PC_FP_ONE / 2)) {
-		this_cpu_inc(ms_stat_shielded);
+		raw_cpu_inc(ms_stat_shielded);
 		return false;
 	}
 	return true;
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_allow_preempt);
+
+int ms_telemetry_snprint(char *buf, size_t size)
+{
+	int t = atomic_read(&ms_tier);
+
+	return scnprintf(buf, size,
+			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\n",
+			 atomic_read(&ms_enabled),
+			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
+			 ms_pressure_now());
+}
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
 {

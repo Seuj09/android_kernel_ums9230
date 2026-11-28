@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * FramePulse: touch/scroll-driven micro-boosts for schedutil CPU utilization,
- * devfreq floor, and cpuidle exit-latency cap.
+ * FramePulse (v0.5.0): thermal-coupled touch/scroll micro-boosts for schedutil
+ * CPU utilization, simple_ondemand devfreq floor, and cpuidle exit-latency cap.
+ *
+ * PulseLink: automatically scales boost floors by ThermFlow thermal headroom
+ * (0..1024) when thermal_derate=1, so touch boosts never fight thermal limits.
  *
  * No kernel timers, no wakelocks: boost windows use wrap-safe jiffies stamps
- * and expire lazily on the consumer hot paths.
+ * initialized at framepulse_init() and expire lazily on consumer hot paths.
  */
 #define pr_fmt(fmt) "framepulse: " fmt
 
@@ -18,6 +21,7 @@
 #include "pulsecore_internal.h"
 
 static atomic_t fp_enabled		= ATOMIC_INIT(1);
+static atomic_t fp_thermal_derate	= ATOMIC_INIT(1);
 static unsigned int input_boost_ms	= 85;
 static unsigned int scroll_boost_ms	= 110;
 static unsigned int util_clamp_min	= 256;	/* per-1024 of cluster capacity */
@@ -38,6 +42,7 @@ static void fp_apply_profile(const struct pc_profile_data *cfg)
 	WRITE_ONCE(util_clamp_min, cfg->fp_util_clamp_min);
 	WRITE_ONCE(devfreq_floor_pct, cfg->fp_devfreq_floor_pct);
 	WRITE_ONCE(idle_latency_cap_us, cfg->fp_idle_latency_cap_us);
+	atomic_set(&fp_thermal_derate, cfg->fp_thermal_derate ? 1 : 0);
 }
 
 static inline void fp_arm_window(unsigned int ms)
@@ -45,20 +50,21 @@ static inline void fp_arm_window(unsigned int ms)
 	unsigned long now = jiffies;
 	unsigned long until = now + msecs_to_jiffies(ms);
 	unsigned long prev_until = READ_ONCE(fp_boost_until_jiffies);
+	bool first = !atomic_read(&fp_has_touched);
 
 	if (!ms)
 		return;
 
 	WRITE_ONCE(fp_last_touch_jiffies, now);
-	if (!atomic_read(&fp_has_touched))
+	if (first)
 		atomic_set(&fp_has_touched, 1);
 
 	/* Count a new boost window when transitioning from idle -> active. */
-	if (!time_before(now, prev_until))
-		this_cpu_inc(fp_boost_events);
+	if (first || !time_before(now, prev_until))
+		raw_cpu_inc(fp_boost_events);
 
-	/* Only extend the boost window forward, never shorten it. */
-	if (time_after(until, prev_until))
+	/* Extend the boost window forward (always write on first touch or expiry). */
+	if (first || !time_before(now, prev_until) || time_after(until, prev_until))
 		WRITE_ONCE(fp_boost_until_jiffies, until);
 }
 
@@ -110,21 +116,28 @@ bool pulsecore_framepulse_boost_active(void)
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_boost_active);
 
+static inline unsigned int fp_apply_derate(unsigned int val)
+{
+	if (!val || !atomic_read(&fp_thermal_derate))
+		return val;
+	return (val * pulsecore_thermflow_headroom()) >> 10;
+}
+
 /* Called by schedutil (sugov_get_util): per-1024 utilization floor; 0 = off. */
 unsigned int pulsecore_framepulse_util_floor(void)
 {
 	if (!pulsecore_framepulse_boost_active())
 		return 0;
-	return READ_ONCE(util_clamp_min);
+	return fp_apply_derate(READ_ONCE(util_clamp_min));
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_util_floor);
 
-/* Called by devfreq (update_devfreq): percent of [min_freq..max_freq]; 0 = off. */
+/* Called by simple_ondemand devfreq: percent of [min_freq..max_freq]; 0 = off. */
 unsigned int pulsecore_framepulse_devfreq_floor_pct(void)
 {
 	if (!pulsecore_framepulse_boost_active())
 		return 0;
-	return READ_ONCE(devfreq_floor_pct);
+	return fp_apply_derate(READ_ONCE(devfreq_floor_pct));
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_devfreq_floor_pct);
 
@@ -133,9 +146,30 @@ unsigned int pulsecore_framepulse_idle_latency_cap_us(void)
 {
 	if (!pulsecore_framepulse_boost_active())
 		return 0;
+	/* When thermally saturated (headroom < 256), allow deep idle to cool down. */
+	if (atomic_read(&fp_thermal_derate) &&
+	    pulsecore_thermflow_headroom() < 256U)
+		return 0;
 	return READ_ONCE(idle_latency_cap_us);
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_idle_latency_cap_us);
+
+int fp_telemetry_snprint(char *buf, size_t size)
+{
+	unsigned long boosts = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		boosts += per_cpu(fp_boost_events, cpu);
+
+	return scnprintf(buf, size,
+			 "fp_enabled=%d\nfp_active=%d\nfp_boosts=%lu\nfp_eff_util=%u\nfp_eff_devfreq=%u\n",
+			 atomic_read(&fp_enabled),
+			 pulsecore_framepulse_boost_active() ? 1 : 0,
+			 boosts,
+			 fp_apply_derate(READ_ONCE(util_clamp_min)),
+			 fp_apply_derate(READ_ONCE(devfreq_floor_pct)));
+}
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
 {
@@ -153,6 +187,24 @@ static ssize_t enabled_store(struct kobject *k, struct kobj_attribute *a,
 }
 static struct kobj_attribute fp_attr_enabled =
 	__ATTR(enabled, 0644, enabled_show, enabled_store);
+
+static ssize_t thermal_derate_show(struct kobject *k, struct kobj_attribute *a,
+				   char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&fp_thermal_derate));
+}
+static ssize_t thermal_derate_store(struct kobject *k, struct kobj_attribute *a,
+				    const char *buf, size_t count)
+{
+	bool v;
+
+	if (kstrtobool(buf, &v))
+		return -EINVAL;
+	atomic_set(&fp_thermal_derate, v ? 1 : 0);
+	return count;
+}
+static struct kobj_attribute fp_attr_derate =
+	__ATTR(thermal_derate, 0644, thermal_derate_show, thermal_derate_store);
 
 static ssize_t boost_active_show(struct kobject *k, struct kobj_attribute *a,
 				 char *buf)
@@ -183,12 +235,15 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 		boosts += per_cpu(fp_boost_events, cpu);
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "active=%d boost_events=%lu util_floor=%u devfreq_pct=%u idle_cap_us=%u\n",
+			 "active=%d boost_events=%lu util_floor=%u eff_util=%u devfreq_pct=%u eff_devfreq=%u idle_cap_us=%u headroom=%u\n",
 			 pulsecore_framepulse_boost_active() ? 1 : 0,
 			 boosts,
 			 READ_ONCE(util_clamp_min),
+			 fp_apply_derate(READ_ONCE(util_clamp_min)),
 			 READ_ONCE(devfreq_floor_pct),
-			 READ_ONCE(idle_latency_cap_us));
+			 fp_apply_derate(READ_ONCE(devfreq_floor_pct)),
+			 READ_ONCE(idle_latency_cap_us),
+			 pulsecore_thermflow_headroom());
 }
 static struct kobj_attribute fp_attr_stats = __ATTR_RO(stats);
 
@@ -218,6 +273,7 @@ FP_UINT_RW(idle_latency_cap_us, idle_latency_cap_us, 10000)
 
 static struct attribute *fp_attrs[] = {
 	&fp_attr_enabled.attr,
+	&fp_attr_derate.attr,
 	&fp_attr_active.attr,
 	&fp_attr_age.attr,
 	&fp_attr_input_boost_ms.attr,
@@ -240,6 +296,8 @@ int __init framepulse_init(void)
 {
 	int ret;
 
+	WRITE_ONCE(fp_boost_until_jiffies, jiffies);
+	WRITE_ONCE(fp_last_touch_jiffies, jiffies);
 	pc_subsystems[PC_SUBSYS_FRAMEPULSE].apply_profile = fp_apply_profile;
 	ret = kobject_init_and_add(&pc_subsystems[PC_SUBSYS_FRAMEPULSE].kobj,
 				   &fp_ktype, pc_root_kobj, "%s",
