@@ -25,6 +25,7 @@
 #include <linux/freezer.h>
 #include <linux/page_owner.h>
 #include <linux/psi.h>
+#include <linux/pulsecore.h>
 #include "internal.h"
 
 #ifdef CONFIG_COMPACTION
@@ -1906,6 +1907,10 @@ static bool should_proactive_compact_node(pg_data_t *pgdat)
 
 	if (!sysctl_compaction_proactiveness || kswapd_is_running(pgdat))
 		return false;
+#ifdef CONFIG_PULSECORE_MEMPULSE
+	if (!pulsecore_mempulse_allow_proactive_compact())
+		return false;
+#endif
 
 	wmark_high = fragmentation_score_wmark(pgdat, false);
 	return fragmentation_score_node(pgdat) > wmark_high;
@@ -1944,6 +1949,10 @@ static enum compact_result __compact_finished(struct compact_control *cc)
 		pgdat = cc->zone->zone_pgdat;
 		if (kswapd_is_running(pgdat))
 			return COMPACT_PARTIAL_SKIPPED;
+#ifdef CONFIG_PULSECORE_MEMPULSE
+		if (!pulsecore_mempulse_allow_proactive_compact())
+			return COMPACT_PARTIAL_SKIPPED;
+#endif
 
 		score = fragmentation_score_zone(cc->zone);
 		wmark_low = fragmentation_score_wmark(pgdat, true);

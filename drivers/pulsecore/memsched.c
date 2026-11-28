@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemSched (v0.6.0): RAM-tier & PSI memory-pressure coupled CFS scheduler aid
+ * MemSched (v0.7.0): RAM-tier & PSI memory-pressure coupled CFS scheduler aid
+ * + EEVDF-inspired latency-nice wakeup preemption & lag-bounded sleeper placement
  * + soft big.LITTLE background little-core containment for CASS.
  *
- * - Coexists cleanly with BORE and uclamp (scales ONLY vruntime delta).
+ * - Coexists cleanly with BORE and uclamp (zero struct sched_entity edits).
  * - Discounts kswapd / PF_MEMALLOC (boosted to max 0.5x if PulseGuard degrades).
  * - Treats BinderPulse-boosted IPC workers as transient foreground tasks.
+ * - Recreates Linux 6.6+ EEVDF tight-deadline preemption for foreground/IPC
+ *   tasks and long-slice / lag-bounded placement for background tasks.
  * - Softly steers noisy background user tasks toward little cores in CASS when
  *   interactive boost or memory pressure is active (keeping big cores clean).
  */
@@ -65,6 +68,7 @@ static unsigned int reclaim_discount	= 256;
 static unsigned int pressure_decay_ms	= 900;
 static unsigned int protect_fg_preempt	= 1;
 static unsigned int bg_little_contain	= 1;
+static unsigned int eevdf_latency	= 1;
 static unsigned int profile_penalty_scale = PC_FP_ONE;
 
 static DEFINE_PER_CPU(unsigned long, ms_stat_penalized);
@@ -72,6 +76,8 @@ static DEFINE_PER_CPU(unsigned long, ms_stat_discounted);
 static DEFINE_PER_CPU(unsigned long, ms_stat_shielded);
 static DEFINE_PER_CPU(unsigned long, ms_stat_memstalls);
 static DEFINE_PER_CPU(unsigned long, ms_stat_little_steers);
+static DEFINE_PER_CPU(unsigned long, ms_stat_eevdf_fast);
+static DEFINE_PER_CPU(unsigned long, ms_stat_eevdf_defer);
 
 static void ms_apply_tier(int tier)
 {
@@ -300,20 +306,108 @@ bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_allow_preempt);
 
+static inline bool ms_task_is_latency_crit(struct task_struct *t)
+{
+	if (pulsecore_binderpulse_is_boosted(t))
+		return true;
+	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
+		return false;
+	if (likely(t->signal) && READ_ONCE(t->signal->oom_score_adj) <= 0) {
+		if (pulsecore_framepulse_boost_active() ||
+		    pulsecore_framepulse_launch_active() ||
+		    task_nice(t) < 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * EEVDF-inspired wakeup granularity scaling (Linux 6.6 EEVDF + 6.2 latency_nice
+ * recreation, zero struct sched_entity edits):
+ * - Latency-critical foreground / BinderPulse / LaunchPulse tasks get 1/4x
+ *   wakeup_gran so they preempt non-critical tasks with sub-ms responsiveness.
+ * - Background tasks waking against foreground tasks get 2x wakeup_gran so
+ *   batch jobs don't cause pointless UI context switches.
+ */
+s64 pulsecore_memsched_scale_wakeup_gran(struct task_struct *curr,
+					 struct task_struct *wakee, s64 gran)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled) ||
+	    !READ_ONCE(eevdf_latency) || !curr || !wakee || gran <= 0)
+		return gran;
+
+	if (wakee->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
+		return gran;
+	if (curr->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
+		return gran;
+
+	if (!pulsecore_guard_is_degraded() &&
+	    ms_task_is_latency_crit(wakee) && !ms_task_is_latency_crit(curr)) {
+		raw_cpu_inc(ms_stat_eevdf_fast);
+		return gran >> 2;
+	}
+
+	if (!ms_user_task_is_fg(wakee) && ms_user_task_is_fg(curr)) {
+		raw_cpu_inc(ms_stat_eevdf_defer);
+		if (gran <= (S64_MAX >> 1))
+			return gran << 1;
+	}
+
+	return gran;
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_scale_wakeup_gran);
+
+/*
+ * EEVDF-inspired lag-bounded sleeper placement (place_entity):
+ * - Latency-critical tasks waking from sleep receive full sched_latency lag
+ *   credit (up to max_thresh) to prevent wakeup starvation.
+ * - Background tasks waking under touch/launch or memory pressure receive half
+ *   sleeper credit so background wake storms don't jump ahead of UI threads.
+ */
+unsigned long pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
+						    unsigned long thresh,
+						    unsigned long max_thresh)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled) ||
+	    !READ_ONCE(eevdf_latency) || !p || !thresh)
+		return thresh;
+
+	if (p->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
+		return thresh;
+
+	if (!pulsecore_guard_is_degraded() && ms_task_is_latency_crit(p)) {
+		unsigned long boosted = thresh << 1;
+
+		if (boosted > max_thresh || boosted < thresh)
+			boosted = max_thresh;
+		return boosted;
+	}
+
+	if (!ms_user_task_is_fg(p) &&
+	    (pulsecore_framepulse_boost_active() || ms_pressure_now() >= 128))
+		return thresh >> 1;
+
+	return thresh;
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_scale_sleep_thresh);
+
 int ms_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long little = 0;
+	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0;
 	int t = atomic_read(&ms_tier);
 	int cpu;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		little += per_cpu(ms_stat_little_steers, cpu);
+		eevdf_f += per_cpu(ms_stat_eevdf_fast, cpu);
+		eevdf_d += per_cpu(ms_stat_eevdf_defer, cpu);
+	}
 
 	return scnprintf(buf, size,
-			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_little_steers=%lu\n",
+			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\n",
 			 atomic_read(&ms_enabled),
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
-			 ms_pressure_now(), little);
+			 ms_pressure_now(), little, eevdf_f, eevdf_d);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -376,11 +470,13 @@ MS_UINT_RW(reclaim_discount, reclaim_discount, 0, PC_FP_ONE - MS_DISCOUNT_MIN)
 MS_UINT_RW(pressure_decay_ms, pressure_decay_ms, 100, 10000)
 MS_UINT_RW(protect_fg_preempt, protect_fg_preempt, 0, 1)
 MS_UINT_RW(bg_little_contain, bg_little_contain, 0, 1)
+MS_UINT_RW(eevdf_latency, eevdf_latency, 0, 1)
 
 static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
-	unsigned long pen = 0, disc = 0, shield = 0, stalls = 0, little = 0;
+	unsigned long pen = 0, disc = 0, shield = 0, stalls = 0;
+	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0;
 	int t = atomic_read(&ms_tier);
 	int cpu;
 
@@ -390,17 +486,19 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 		shield += per_cpu(ms_stat_shielded, cpu);
 		stalls += per_cpu(ms_stat_memstalls, cpu);
 		little += per_cpu(ms_stat_little_steers, cpu);
+		eevdf_f += per_cpu(ms_stat_eevdf_fast, cpu);
+		eevdf_d += per_cpu(ms_stat_eevdf_defer, cpu);
 	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu memstalls=%lu\n",
+			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu eevdf_fast=%lu eevdf_defer=%lu memstalls=%lu\n",
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
 			 ms_pressure_now(),
 			 READ_ONCE(burst_threshold_us),
 			 READ_ONCE(bg_burst_penalty),
 			 READ_ONCE(bg_pressure_extra),
 			 READ_ONCE(reclaim_discount),
-			 pen, disc, shield, little, stalls);
+			 pen, disc, shield, little, eevdf_f, eevdf_d, stalls);
 }
 static struct kobj_attribute ms_attr_stats = __ATTR_RO(stats);
 
@@ -415,6 +513,7 @@ static struct attribute *ms_attrs[] = {
 	&ms_attr_pressure_decay_ms.attr,
 	&ms_attr_protect_fg_preempt.attr,
 	&ms_attr_bg_little_contain.attr,
+	&ms_attr_eevdf_latency.attr,
 	&ms_attr_stats.attr,
 	NULL,
 };

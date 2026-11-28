@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore core (v0.6.0): /sys/kernel/pulsecore/ registry, live 5-profile
+ * PulseCore core (v0.7.0): /sys/kernel/pulsecore/ registry, live 5-profile
  * state machine, unified CASS steering helpers, late_initcall safe activation,
  * and unified telemetry snapshot across all 7 subsystems.
  */

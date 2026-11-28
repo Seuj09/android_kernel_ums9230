@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore (v0.6.0) - internal shared types, profile table, telemetry, and
+ * PulseCore (v0.7.0) - internal shared types, profile table, telemetry, and
  * subsystem lifecycle. Internal to drivers/pulsecore/.
  */
 #ifndef _PULSECORE_INTERNAL_H

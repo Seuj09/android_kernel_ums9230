@@ -510,6 +510,23 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 	 * into the same scale so we can compare.
 	 */
 	boost = (sg_cpu->iowait_boost * max) >> SCHED_CAPACITY_SHIFT;
+#ifdef CONFIG_UCLAMP_TASK
+	if (uclamp_is_used()) {
+		struct rq *rq = cpu_rq(sg_cpu->cpu);
+
+		if (!(rq->uclamp_flags & UCLAMP_FLAG_IDLE)) {
+			unsigned long umax =
+				READ_ONCE(rq->uclamp[UCLAMP_MAX].value);
+
+			if (umax && boost > umax)
+				boost = umax;
+		}
+	}
+#endif
+#ifdef CONFIG_PULSECORE_IOFLOW
+	boost = pulsecore_ioflow_cap_iowait_boost(cpu_rq(sg_cpu->cpu)->curr,
+						  boost, max);
+#endif
 	return max(boost, util);
 }
 

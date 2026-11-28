@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v0.6.0)
+ * PulseCore - public kernel hook API (v0.7.0)
  *
  * Seven coordinated, KMI-safe Android QoL subsystems with zero-overhead
  * compile-time no-op stubs when disabled:
- *   ThermFlow, MemPulse, MemSched, FramePulse (+LaunchPulse), IOFlow,
- *   BinderPulse, and PulseGuard (self-healing stability supervisor).
+ *   ThermFlow, MemPulse (+CompactGuard), MemSched (+EEVDF latency & CASS),
+ *   FramePulse (+LaunchPulse), IOFlow (+iowait gating), BinderPulse, and
+ *   PulseGuard (self-healing stability supervisor).
  */
 #ifndef _LINUX_PULSECORE_H
 #define _LINUX_PULSECORE_H
@@ -13,7 +14,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"0.6.0"
+#define PULSECORE_VERSION	"0.7.0"
 
 struct task_struct;
 struct power_supply;
@@ -95,12 +96,13 @@ pulsecore_thermflow_filter_prop(struct power_supply *psy,
 static inline unsigned int pulsecore_thermflow_headroom(void) { return 1024; }
 #endif
 
-/* ---- MemPulse (MGLRU / vmscan / OOM hooks) ---- */
+/* ---- MemPulse (MGLRU / vmscan / OOM / CompactGuard hooks) ---- */
 #ifdef CONFIG_PULSECORE_MEMPULSE
 int pulsecore_mempulse_effective_swappiness(int base);
 unsigned int pulsecore_mempulse_mglru_ttl_ms(unsigned int fallback_ms);
 bool pulsecore_mempulse_task_is_protected(struct task_struct *task);
 void pulsecore_mempulse_note_fg_task(struct task_struct *task);
+bool pulsecore_mempulse_allow_proactive_compact(void);
 #else
 static inline int pulsecore_mempulse_effective_swappiness(int base)
 {
@@ -116,14 +118,23 @@ static inline bool pulsecore_mempulse_task_is_protected(struct task_struct *t)
 	return false;
 }
 static inline void pulsecore_mempulse_note_fg_task(struct task_struct *t) { }
+static inline bool pulsecore_mempulse_allow_proactive_compact(void)
+{
+	return true;
+}
 #endif
 
-/* ---- MemSched (CFS / PSI hooks) ---- */
+/* ---- MemSched (CFS / EEVDF-latency / PSI / CASS hooks) ---- */
 #ifdef CONFIG_PULSECORE_MEMSCHED
 u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 				      u64 burst_ns);
 bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 				      struct task_struct *curr);
+s64 pulsecore_memsched_scale_wakeup_gran(struct task_struct *curr,
+					 struct task_struct *wakee, s64 gran);
+unsigned long pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
+						    unsigned long thresh,
+						    unsigned long max_thresh);
 void pulsecore_memsched_on_memstall(void);
 int pulsecore_memsched_pressure(void);
 bool pulsecore_memsched_task_prefer_little(struct task_struct *p);
@@ -137,6 +148,19 @@ static inline bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 						    struct task_struct *curr)
 {
 	return true;
+}
+static inline s64 pulsecore_memsched_scale_wakeup_gran(struct task_struct *curr,
+						       struct task_struct *wakee,
+						       s64 gran)
+{
+	return gran;
+}
+static inline unsigned long
+pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
+				      unsigned long thresh,
+				      unsigned long max_thresh)
+{
+	return thresh;
 }
 static inline void pulsecore_memsched_on_memstall(void) { }
 static inline int pulsecore_memsched_pressure(void) { return 0; }
@@ -182,17 +206,26 @@ pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
 }
 #endif
 
-/* ---- IOFlow (foreground-aware readahead accelerator) ---- */
+/* ---- IOFlow (foreground-aware readahead + schedutil iowait gating) ---- */
 #ifdef CONFIG_PULSECORE_IOFLOW
 unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 					 unsigned long max_pages,
 					 unsigned long io_pages);
+unsigned long pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
+						unsigned long boost,
+						unsigned long max);
 #else
 static inline unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 						       unsigned long max_pages,
 						       unsigned long io_pages)
 {
 	return max_pages;
+}
+static inline unsigned long
+pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
+				  unsigned long boost, unsigned long max)
+{
+	return boost;
 }
 #endif
 

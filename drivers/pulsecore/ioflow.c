@@ -1,15 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * IOFlow (v0.5.0): foreground-aware readahead accelerator.
+ * IOFlow (v0.7.0): foreground-aware readahead accelerator + schedutil iowait
+ * boost thermal/workload gating.
  *
- * Hooks mm/readahead.c:ondemand_readahead() with a purely read-only window
- * size hint (zero filesystem writeback/barrier/metadata modifications):
- * - Interactive foreground tasks (oom_score_adj <= 100, nice < 5) get an
- *   adaptive readahead boost during touch/app-launch windows so APK/DEX/SO
- *   pages load in fewer eMMC/UFS transactions.
- * - Background tasks (oom_score_adj > 200 or nice >= 5) get their readahead
- *   window gently trimmed when FramePulse touch boost or MemSched memory
- *   pressure is active, preventing cache thrashing and I/O contention.
+ * 1. Hooks mm/readahead.c:ondemand_readahead() with a purely read-only window
+ *    size hint (zero filesystem writeback/barrier/metadata modifications):
+ *    - Interactive foreground / launching / BinderPulse tasks get an adaptive
+ *      readahead boost so APK/DEX/SO pages load in fewer eMMC/UFS transactions.
+ *    - Background tasks get their readahead window gently trimmed during touch
+ *      or memory pressure to prevent cache thrashing.
+ * 2. Hooks kernel/sched/cpufreq_schedutil.c:sugov_iowait_apply() (inspired by
+ *    Linux 5.10-6.8 schedutil iowait/uclamp refinements):
+ *    - Caps background task iowait_boost to 25% of cluster capacity outside
+ *      interactive bursts so dex2oat/backups don't spike big cores to max OPP.
+ *    - Smoothly scales foreground iowait_boost by ThermFlow headroom x
+ *      PulseGuard scale (25% floor) to eliminate thermal spikes during I/O.
  */
 #define pr_fmt(fmt) "ioflow: " fmt
 
@@ -27,9 +32,11 @@ static atomic_t io_enabled		= ATOMIC_INIT(1);
 static unsigned int fg_ra_boost_pct	= 150;	/* 100..250% */
 static unsigned int bg_ra_cap_pct	= 60;	/* 25..100% */
 static unsigned int max_ra_pages	= 128;	/* 512 KiB default ceiling */
+static unsigned int iowait_gate		= 1;
 
 static DEFINE_PER_CPU(unsigned long, io_stat_fg_boosted);
 static DEFINE_PER_CPU(unsigned long, io_stat_bg_trimmed);
+static DEFINE_PER_CPU(unsigned long, io_stat_iowait_capped);
 
 static void io_apply_profile(const struct pc_profile_data *cfg)
 {
@@ -114,19 +121,74 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 }
 EXPORT_SYMBOL_GPL(pulsecore_ioflow_adjust_ra);
 
+/*
+ * Workload-, thermal-, and PulseGuard-aware schedutil iowait_boost cap.
+ * Called under rq->lock from sugov_iowait_apply(): strictly lock-free, O(1).
+ */
+unsigned long pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
+						unsigned long boost,
+						unsigned long max)
+{
+	bool is_bg = false;
+	unsigned int scale, eff_scale;
+	unsigned long cap;
+
+	if (!pc_running() || !atomic_read(&io_enabled) ||
+	    !READ_ONCE(iowait_gate) || !boost || !max)
+		return boost;
+
+	if (!curr ||
+	    (curr->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING)))
+		return boost;
+
+	if (!pulsecore_binderpulse_is_boosted(curr)) {
+		if (curr->policy == SCHED_BATCH || curr->policy == SCHED_IDLE ||
+		    task_nice(curr) >= 5) {
+			is_bg = true;
+		} else if (likely(curr->signal) &&
+			   READ_ONCE(curr->signal->oom_score_adj) > 200) {
+			is_bg = true;
+		}
+	}
+
+	if (is_bg && !pulsecore_framepulse_boost_active()) {
+		cap = max >> 2;
+		if (boost > cap) {
+			raw_cpu_inc(io_stat_iowait_capped);
+			return cap;
+		}
+		return boost;
+	}
+
+	scale = (pulsecore_thermflow_headroom() *
+		 pulsecore_guard_boost_scale()) >> 10;
+	eff_scale = max(scale, 256U);
+	if (eff_scale < PC_FP_ONE) {
+		cap = (boost * eff_scale) >> 10;
+		if (cap < boost) {
+			raw_cpu_inc(io_stat_iowait_capped);
+			return cap;
+		}
+	}
+
+	return boost;
+}
+EXPORT_SYMBOL_GPL(pulsecore_ioflow_cap_iowait_boost);
+
 int io_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long fg = 0, bg = 0;
+	unsigned long fg = 0, bg = 0, iow = 0;
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
 		fg += per_cpu(io_stat_fg_boosted, cpu);
 		bg += per_cpu(io_stat_bg_trimmed, cpu);
+		iow += per_cpu(io_stat_iowait_capped, cpu);
 	}
 
 	return scnprintf(buf, size,
-			 "io_enabled=%d\nio_fg_boosted=%lu\nio_bg_trimmed=%lu\n",
-			 atomic_read(&io_enabled), fg, bg);
+			 "io_enabled=%d\nio_fg_boosted=%lu\nio_bg_trimmed=%lu\nio_iowait_capped=%lu\n",
+			 atomic_read(&io_enabled), fg, bg, iow);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -167,24 +229,27 @@ static struct kobj_attribute io_attr_##_name = __ATTR(_name, 0644,	\
 IO_UINT_RW(fg_ra_boost_pct, fg_ra_boost_pct, 100, 250)
 IO_UINT_RW(bg_ra_cap_pct, bg_ra_cap_pct, 25, 100)
 IO_UINT_RW(max_ra_pages, max_ra_pages, 16, IO_RA_CEIL_PAGES)
+IO_UINT_RW(iowait_gate, iowait_gate, 0, 1)
 
 static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
-	unsigned long fg = 0, bg = 0;
+	unsigned long fg = 0, bg = 0, iow = 0;
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
 		fg += per_cpu(io_stat_fg_boosted, cpu);
 		bg += per_cpu(io_stat_bg_trimmed, cpu);
+		iow += per_cpu(io_stat_iowait_capped, cpu);
 	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "fg_boost_pct=%u bg_cap_pct=%u max_ra_pages=%u fg_boosted=%lu bg_trimmed=%lu\n",
+			 "fg_boost_pct=%u bg_cap_pct=%u max_ra_pages=%u iowait_gate=%u fg_boosted=%lu bg_trimmed=%lu iowait_capped=%lu\n",
 			 READ_ONCE(fg_ra_boost_pct),
 			 READ_ONCE(bg_ra_cap_pct),
 			 READ_ONCE(max_ra_pages),
-			 fg, bg);
+			 READ_ONCE(iowait_gate),
+			 fg, bg, iow);
 }
 static struct kobj_attribute io_attr_stats = __ATTR_RO(stats);
 
@@ -193,6 +258,7 @@ static struct attribute *io_attrs[] = {
 	&io_attr_fg_ra_boost_pct.attr,
 	&io_attr_bg_ra_cap_pct.attr,
 	&io_attr_max_ra_pages.attr,
+	&io_attr_iowait_gate.attr,
 	&io_attr_stats.attr,
 	NULL,
 };

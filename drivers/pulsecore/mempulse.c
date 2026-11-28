@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemPulse (v0.5.0): MGLRU working-set TTL (with PulseLink touch-scroll boost),
+ * MemPulse (v0.7.0): MGLRU working-set TTL (with PulseLink touch-scroll boost),
  * swappiness bias (wired to both MGLRU and classic LRU), ZRAM compression
- * preference, and post-badness foreground-chain OOM protection.
+ * preference, post-badness foreground-chain OOM protection, and CompactGuard
+ * (interaction- and thermal-gated Linux 5.9+ proactive compaction).
  */
 #define pr_fmt(fmt) "mempulse: " fmt
 
@@ -27,6 +28,7 @@ static int swappiness_bias;
 static unsigned int mglru_min_ttl_ms	= 1500;
 static unsigned int touch_ttl_boost_ms	= 500;
 static unsigned int fg_chain_depth	= 3;
+static unsigned int compact_gate	= 1;
 
 static DEFINE_MUTEX(mp_zram_lock);
 static char zram_comp_algo[16]		= "lz4kd";
@@ -37,6 +39,7 @@ static char fg_chain[MP_FG_CHAIN_MAX][MP_FG_COMM_LEN];
 static unsigned int fg_chain_pos;
 
 static DEFINE_PER_CPU(unsigned long, mp_oom_protections);
+static DEFINE_PER_CPU(unsigned long, mp_compact_deferred);
 
 static void mp_apply_profile(const struct pc_profile_data *cfg)
 {
@@ -191,20 +194,44 @@ bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
 }
 EXPORT_SYMBOL_GPL(pulsecore_mempulse_task_is_protected);
 
+/*
+ * CompactGuard: gates Linux 5.9+ proactive compaction (mm/compaction.c) so
+ * kcompactd yields during touch/scroll/app-launch bursts, thermal throttling
+ * (< 50% ThermFlow headroom), or PulseGuard guarded/degraded states, and
+ * resumes cleanly during quiet idle windows.
+ */
+bool pulsecore_mempulse_allow_proactive_compact(void)
+{
+	if (!pc_running() || !atomic_read(&mp_enabled) ||
+	    !READ_ONCE(compact_gate))
+		return true;
+
+	if (pulsecore_framepulse_boost_active() ||
+	    pulsecore_thermflow_headroom() < (PC_FP_ONE / 2) ||
+	    pulsecore_guard_boost_scale() < PC_FP_ONE) {
+		raw_cpu_inc(mp_compact_deferred);
+		return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(pulsecore_mempulse_allow_proactive_compact);
+
 int mp_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long oom_prot = 0;
+	unsigned long oom_prot = 0, cdef = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		oom_prot += per_cpu(mp_oom_protections, cpu);
+		cdef += per_cpu(mp_compact_deferred, cpu);
+	}
 
 	return scnprintf(buf, size,
-			 "mp_enabled=%d\nmp_mglru_ttl_ms=%u\nmp_swappiness=%d\nmp_oom_protections=%lu\n",
+			 "mp_enabled=%d\nmp_mglru_ttl_ms=%u\nmp_swappiness=%d\nmp_oom_protections=%lu\nmp_compact_deferred=%lu\n",
 			 atomic_read(&mp_enabled),
 			 pulsecore_mempulse_mglru_ttl_ms(READ_ONCE(mglru_min_ttl_ms)),
 			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
-			 oom_prot);
+			 oom_prot, cdef);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -263,6 +290,7 @@ static struct kobj_attribute mp_attr_swappiness_bias =
 MP_UINT_RW(mglru_min_ttl_ms, mglru_min_ttl_ms, MP_MGLRU_TTL_MAX_MS)
 MP_UINT_RW(touch_ttl_boost_ms, touch_ttl_boost_ms, 2000)
 MP_UINT_RW(fg_chain_depth, fg_chain_depth, MP_FG_CHAIN_MAX)
+MP_UINT_RW(compact_gate, compact_gate, 1)
 
 static ssize_t zram_comp_algo_show(struct kobject *k, struct kobj_attribute *a,
 				   char *buf)
@@ -326,20 +354,22 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
 	unsigned long ram_mb = ((u64)pc_totalram_pages() << (PAGE_SHIFT - 10)) >> 10;
-	unsigned long oom_prot = 0;
+	unsigned long oom_prot = 0, cdef = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		oom_prot += per_cpu(mp_oom_protections, cpu);
+		cdef += per_cpu(mp_compact_deferred, cpu);
+	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u touch_boost_ms=%u fg_chain_depth=%u oom_protections=%lu\n",
+			 "ram_mb=%lu effective_swappiness=%d mglru_ttl_ms=%u touch_boost_ms=%u fg_chain_depth=%u oom_protections=%lu compact_deferred=%lu\n",
 			 ram_mb,
 			 pulsecore_mempulse_effective_swappiness(vm_swappiness),
 			 READ_ONCE(mglru_min_ttl_ms),
 			 READ_ONCE(touch_ttl_boost_ms),
 			 READ_ONCE(fg_chain_depth),
-			 oom_prot);
+			 oom_prot, cdef);
 }
 static struct kobj_attribute mp_attr_stats = __ATTR_RO(stats);
 
@@ -349,6 +379,7 @@ static struct attribute *mp_attrs[] = {
 	&mp_attr_mglru_min_ttl_ms.attr,
 	&mp_attr_touch_ttl_boost_ms.attr,
 	&mp_attr_fg_chain_depth.attr,
+	&mp_attr_compact_gate.attr,
 	&mp_attr_zram_comp.attr,
 	&mp_attr_fg_chain.attr,
 	&mp_attr_stats.attr,
