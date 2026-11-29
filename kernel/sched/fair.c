@@ -7919,6 +7919,14 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 		return 0;
 	}
 
+#ifdef CONFIG_PULSECORE_MEMSCHED
+	if (arch_scale_cpu_capacity(env->src_cpu) >
+	    arch_scale_cpu_capacity(env->dst_cpu) &&
+	    env->src_rq->nr_running <= 2 &&
+	    pulsecore_memsched_anchor_big(p))
+		return 0;
+#endif
+
 	/*
 	 * Aggressive migration if:
 	 * 1) destination numa is preferred

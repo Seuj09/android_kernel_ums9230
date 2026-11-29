@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v0.9.0)
+ * PulseCore - public kernel hook API (v1.0.0 — "Exceed All Limits")
  *
- * Seven coordinated, KMI-safe Android QoL subsystems + PulseGov custom
- * scheduler-driven CPUFreq governor, with zero-overhead compile-time no-op
- * stubs when disabled:
- *   ThermFlow, MemPulse (+CompactGuard, SwapFlow, SlabShield), MemSched
- *   (+EEVDF latency & CASS), FramePulse (+LaunchPulse & CASS Turbo),
- *   IOFlow (+iowait gate, WriteFlow), BinderPulse, PulseGuard, and PulseGov.
+ * Seven coordinated, KMI-safe Android QoL subsystems + PulseGov CPU &
+ * PulseGPU devfreq governors, with zero-overhead compile-time stubs:
+ *   ThermFlow (+ThermalPredict), MemPulse (+CompactGuard, SwapFlow, SlabShield),
+ *   MemSched (+EEVDF latency, CASS containment, CacheAnchor), FramePulse
+ *   (+LaunchPulse, CASS Turbo, RenderSprint, PulseKick), IOFlow (+iowait gate,
+ *   WriteFlow), BinderPulse, PulseGuard, PulseGov, and PulseGPU.
  */
 #ifndef _LINUX_PULSECORE_H
 #define _LINUX_PULSECORE_H
@@ -15,7 +15,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"0.9.0"
+#define PULSECORE_VERSION	"1.0.0"
 
 struct task_struct;
 struct power_supply;
@@ -123,14 +123,16 @@ static inline int pulsecore_decidegc_to_mc(int decidegc)
 }
 #endif /* CONFIG_PULSECORE */
 
-/* ---- PulseGov & PulseGPU (custom CPU & GPU governors telemetry) ---- */
+/* ---- PulseGov & PulseGPU (custom CPU & GPU governors) ---- */
 #ifdef CONFIG_CPU_FREQ_GOV_PULSEGOV
 int pulsecore_pulsegov_telemetry(char *buf, size_t size);
+void pulsecore_pulsegov_kick(unsigned int util_floor);
 #else
 static inline int pulsecore_pulsegov_telemetry(char *buf, size_t size)
 {
 	return 0;
 }
+static inline void pulsecore_pulsegov_kick(unsigned int util_floor) { }
 #endif
 
 #ifdef CONFIG_DEVFREQ_GOV_PULSEGPU
@@ -218,6 +220,7 @@ unsigned long pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
 void pulsecore_memsched_on_memstall(void);
 int pulsecore_memsched_pressure(void);
 bool pulsecore_memsched_task_prefer_little(struct task_struct *p);
+bool pulsecore_memsched_anchor_big(struct task_struct *p);
 #else
 static inline u64 pulsecore_memsched_scale_vruntime(struct task_struct *t,
 						    u64 vdelta, u64 burst_ns)
@@ -248,9 +251,13 @@ static inline bool pulsecore_memsched_task_prefer_little(struct task_struct *p)
 {
 	return false;
 }
+static inline bool pulsecore_memsched_anchor_big(struct task_struct *p)
+{
+	return false;
+}
 #endif
 
-/* ---- FramePulse + LaunchPulse (input / fork / schedutil / devfreq / cpuidle) ---- */
+/* ---- FramePulse + LaunchPulse + RenderSprint (input/fork/sugov/devfreq/cpuidle) ---- */
 #ifdef CONFIG_PULSECORE_FRAMEPULSE
 void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 				      int value);
@@ -258,6 +265,7 @@ void pulsecore_framepulse_on_fork(struct task_struct *parent,
 				  struct task_struct *child);
 bool pulsecore_framepulse_boost_active(void);
 bool pulsecore_framepulse_launch_active(void);
+bool pulsecore_is_render_thread(struct task_struct *p);
 unsigned int pulsecore_framepulse_util_floor(void);
 unsigned int pulsecore_framepulse_devfreq_floor_pct(void);
 unsigned int pulsecore_framepulse_idle_latency_cap_us(void);
@@ -270,6 +278,10 @@ static inline void pulsecore_framepulse_on_fork(struct task_struct *parent,
 						struct task_struct *child) { }
 static inline bool pulsecore_framepulse_boost_active(void) { return false; }
 static inline bool pulsecore_framepulse_launch_active(void) { return false; }
+static inline bool pulsecore_is_render_thread(struct task_struct *p)
+{
+	return false;
+}
 static inline unsigned int pulsecore_framepulse_util_floor(void) { return 0; }
 static inline unsigned int pulsecore_framepulse_devfreq_floor_pct(void)
 {

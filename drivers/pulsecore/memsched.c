@@ -69,6 +69,7 @@ static unsigned int pressure_decay_ms	= 900;
 static unsigned int protect_fg_preempt	= 1;
 static unsigned int bg_little_contain	= 1;
 static unsigned int eevdf_latency	= 1;
+static unsigned int cache_anchor	= 1;
 static unsigned int profile_penalty_scale = PC_FP_ONE;
 
 static DEFINE_PER_CPU(unsigned long, ms_stat_penalized);
@@ -78,6 +79,7 @@ static DEFINE_PER_CPU(unsigned long, ms_stat_memstalls);
 static DEFINE_PER_CPU(unsigned long, ms_stat_little_steers);
 static DEFINE_PER_CPU(unsigned long, ms_stat_eevdf_fast);
 static DEFINE_PER_CPU(unsigned long, ms_stat_eevdf_defer);
+static DEFINE_PER_CPU(unsigned long, ms_stat_anchored);
 
 static void ms_apply_tier(int tier)
 {
@@ -308,7 +310,8 @@ EXPORT_SYMBOL_GPL(pulsecore_memsched_allow_preempt);
 
 static inline bool ms_task_is_latency_crit(struct task_struct *t)
 {
-	if (pulsecore_binderpulse_is_boosted(t))
+	if (pulsecore_binderpulse_is_boosted(t) ||
+	    pulsecore_is_render_thread(t))
 		return true;
 	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
 		return false;
@@ -320,6 +323,42 @@ static inline bool ms_task_is_latency_crit(struct task_struct *t)
 	}
 	return false;
 }
+
+/*
+ * CacheAnchor (v1.0.0): prevents CFS load_balance() from demoting a cache-warm
+ * foreground, RenderSprint, or BinderPulse task from a Cortex-A75 big core down
+ * onto an A55 little core (called from can_migrate_task() when src_cap > dst_cap
+ * and src_rq->nr_running <= 2). Preserves L1/L2 cache locality without risking
+ * big-core starvation.
+ */
+bool pulsecore_memsched_anchor_big(struct task_struct *p)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled) ||
+	    !READ_ONCE(cache_anchor) || !p)
+		return false;
+	if (p->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
+		return false;
+	if (pulsecore_guard_is_degraded())
+		return false;
+
+	if (pulsecore_binderpulse_is_boosted(p) ||
+	    pulsecore_is_render_thread(p)) {
+		raw_cpu_inc(ms_stat_anchored);
+		return true;
+	}
+
+	if (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
+	    task_nice(p) < 5 &&
+	    (pulsecore_framepulse_boost_active() ||
+	     pulsecore_profile() == PC_PROFILE_SMOOTH ||
+	     pulsecore_profile() == PC_PROFILE_GAMING ||
+	     pulsecore_profile() == PC_PROFILE_ULTRA)) {
+		raw_cpu_inc(ms_stat_anchored);
+		return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_anchor_big);
 
 /*
  * EEVDF-inspired wakeup granularity scaling (Linux 6.6 EEVDF + 6.2 latency_nice
@@ -393,7 +432,7 @@ EXPORT_SYMBOL_GPL(pulsecore_memsched_scale_sleep_thresh);
 
 int ms_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0;
+	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0, anch = 0;
 	int t = atomic_read(&ms_tier);
 	int cpu;
 
@@ -401,13 +440,14 @@ int ms_telemetry_snprint(char *buf, size_t size)
 		little += per_cpu(ms_stat_little_steers, cpu);
 		eevdf_f += per_cpu(ms_stat_eevdf_fast, cpu);
 		eevdf_d += per_cpu(ms_stat_eevdf_defer, cpu);
+		anch += per_cpu(ms_stat_anchored, cpu);
 	}
 
 	return scnprintf(buf, size,
-			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\n",
+			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\nms_anchored=%lu\n",
 			 atomic_read(&ms_enabled),
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
-			 ms_pressure_now(), little, eevdf_f, eevdf_d);
+			 ms_pressure_now(), little, eevdf_f, eevdf_d, anch);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -471,12 +511,13 @@ MS_UINT_RW(pressure_decay_ms, pressure_decay_ms, 100, 10000)
 MS_UINT_RW(protect_fg_preempt, protect_fg_preempt, 0, 1)
 MS_UINT_RW(bg_little_contain, bg_little_contain, 0, 1)
 MS_UINT_RW(eevdf_latency, eevdf_latency, 0, 1)
+MS_UINT_RW(cache_anchor, cache_anchor, 0, 1)
 
 static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 			  char *buf)
 {
 	unsigned long pen = 0, disc = 0, shield = 0, stalls = 0;
-	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0;
+	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0, anch = 0;
 	int t = atomic_read(&ms_tier);
 	int cpu;
 
@@ -488,17 +529,18 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 		little += per_cpu(ms_stat_little_steers, cpu);
 		eevdf_f += per_cpu(ms_stat_eevdf_fast, cpu);
 		eevdf_d += per_cpu(ms_stat_eevdf_defer, cpu);
+		anch += per_cpu(ms_stat_anchored, cpu);
 	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu eevdf_fast=%lu eevdf_defer=%lu memstalls=%lu\n",
+			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu eevdf_fast=%lu eevdf_defer=%lu anchored=%lu memstalls=%lu\n",
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
 			 ms_pressure_now(),
 			 READ_ONCE(burst_threshold_us),
 			 READ_ONCE(bg_burst_penalty),
 			 READ_ONCE(bg_pressure_extra),
 			 READ_ONCE(reclaim_discount),
-			 pen, disc, shield, little, eevdf_f, eevdf_d, stalls);
+			 pen, disc, shield, little, eevdf_f, eevdf_d, anch, stalls);
 }
 static struct kobj_attribute ms_attr_stats = __ATTR_RO(stats);
 
@@ -514,6 +556,7 @@ static struct attribute *ms_attrs[] = {
 	&ms_attr_protect_fg_preempt.attr,
 	&ms_attr_bg_little_contain.attr,
 	&ms_attr_eevdf_latency.attr,
+	&ms_attr_cache_anchor.attr,
 	&ms_attr_stats.attr,
 	NULL,
 };

@@ -26,6 +26,7 @@
 static atomic_t fp_enabled		= ATOMIC_INIT(1);
 static atomic_t fp_thermal_derate	= ATOMIC_INIT(1);
 static atomic_t fp_launch_enabled	= ATOMIC_INIT(1);
+static atomic_t fp_render_sprint	= ATOMIC_INIT(1);
 static unsigned int input_boost_ms	= 85;
 static unsigned int scroll_boost_ms	= 110;
 static unsigned int launch_boost_ms	= 450;
@@ -96,6 +97,7 @@ void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 	if (type == EV_ABS) {
 		if (code == ABS_MT_TRACKING_ID && value >= 0) {
 			fp_arm_window(READ_ONCE(input_boost_ms));
+			pulsecore_pulsegov_kick(READ_ONCE(util_clamp_min));
 		} else if (code == ABS_MT_POSITION_X ||
 			   code == ABS_MT_POSITION_Y) {
 			fp_arm_window(READ_ONCE(scroll_boost_ms));
@@ -112,6 +114,7 @@ void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 		case KEY_HOME:
 		case KEY_BACK:
 			fp_arm_window(READ_ONCE(input_boost_ms));
+			pulsecore_pulsegov_kick(READ_ONCE(util_clamp_min));
 			break;
 		default:
 			break;
@@ -159,8 +162,52 @@ void pulsecore_framepulse_on_fork(struct task_struct *parent,
 	atomic_set(&fp_launch_pid, child->pid);
 	WRITE_ONCE(fp_launch_until_jiffies, until);
 	raw_cpu_inc(fp_launch_events);
+	pulsecore_pulsegov_kick(max(READ_ONCE(util_clamp_min),
+				    READ_ONCE(launch_util_min)));
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_on_fork);
+
+/*
+ * RenderSprint (v1.0.0): zero-daemon, O(1) first-byte identification of
+ * Android frame-critical compositor, render, input, audio, and game-engine
+ * threads (RenderThread, surfaceflinger, hwuiTask, UnityMain, GameThread,
+ * RHIThread, AudioOut_, InputDispatch, mali-cmar).
+ */
+bool pulsecore_is_render_thread(struct task_struct *p)
+{
+	const char *c;
+
+	if (!pc_running() || !atomic_read(&fp_enabled) ||
+	    !atomic_read(&fp_render_sprint) || !p)
+		return false;
+	if (p->flags & (PF_KTHREAD | PF_EXITING))
+		return false;
+
+	c = p->comm;
+	switch (c[0]) {
+	case 'R':
+		return !strncmp(c, "RenderThread", 12) ||
+		       !strncmp(c, "RHIThread", 9);
+	case 's':
+		return !strncmp(c, "surfaceflinger", 14);
+	case 'h':
+		return !strncmp(c, "hwuiTask", 8);
+	case 'U':
+		return !strncmp(c, "UnityMain", 9) ||
+		       !strncmp(c, "UnityGfx", 8);
+	case 'G':
+		return !strncmp(c, "GameThread", 10);
+	case 'A':
+		return !strncmp(c, "AudioOut_", 9);
+	case 'I':
+		return !strncmp(c, "InputDispatch", 13);
+	case 'm':
+		return !strncmp(c, "mali-cmar", 9);
+	default:
+		return false;
+	}
+}
+EXPORT_SYMBOL_GPL(pulsecore_is_render_thread);
 
 bool pulsecore_framepulse_launch_active(void)
 {
@@ -239,10 +286,14 @@ unsigned int pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
 			uc = READ_ONCE(launch_cass_uclamp);
 	}
 
-	if (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
-	    task_nice(p) < 5) {
+	if (pulsecore_is_render_thread(p) ||
+	    (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
+	     task_nice(p) < 5)) {
 		unsigned int fg_uc = READ_ONCE(fg_cass_uclamp);
 
+		if (pulsecore_is_render_thread(p) && fg_uc < 520U &&
+		    pulsecore_framepulse_boost_active())
+			fg_uc = 520U;
 		if (fg_uc > uc)
 			uc = fg_uc;
 	}
@@ -420,10 +471,29 @@ FP_UINT_RW(fg_cass_uclamp, fg_cass_uclamp, 1024)
 FP_UINT_RW(devfreq_floor_pct, devfreq_floor_pct, 100)
 FP_UINT_RW(idle_latency_cap_us, idle_latency_cap_us, 10000)
 
+static ssize_t render_sprint_show(struct kobject *k, struct kobj_attribute *a,
+				  char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&fp_render_sprint));
+}
+static ssize_t render_sprint_store(struct kobject *k, struct kobj_attribute *a,
+				   const char *buf, size_t count)
+{
+	bool v;
+
+	if (kstrtobool(buf, &v))
+		return -EINVAL;
+	atomic_set(&fp_render_sprint, v ? 1 : 0);
+	return count;
+}
+static struct kobj_attribute fp_attr_render_sprint =
+	__ATTR(render_sprint, 0644, render_sprint_show, render_sprint_store);
+
 static struct attribute *fp_attrs[] = {
 	&fp_attr_enabled.attr,
 	&fp_attr_derate.attr,
 	&fp_attr_launch_en.attr,
+	&fp_attr_render_sprint.attr,
 	&fp_attr_active.attr,
 	&fp_attr_age.attr,
 	&fp_attr_input_boost_ms.attr,

@@ -54,11 +54,14 @@ static atomic_t tf_active_wq		= ATOMIC_INIT(0);
 static atomic_t tf_metrics_valid	= ATOMIC_INIT(0);
 static atomic_t tf_state_temp_mc	= ATOMIC_INIT(25000);
 static atomic_t tf_peak_temp_mc		= ATOMIC_INIT(0);
+static atomic_t tf_temp_rate_mc		= ATOMIC_INIT(0); /* mC per 10s */
 static atomic_t tf_state_soc		= ATOMIC_INIT(50);
 static atomic_t tf_state_current	= ATOMIC_INIT(0);
 static atomic_t tf_state_active		= ATOMIC_INIT(0);
 static atomic64_t tf_clamped_writes	= ATOMIC64_INIT(0);
 static atomic_long_t tf_last_poll_jiffies = ATOMIC_LONG_INIT(0);
+static int tf_prev_temp_mc		= 25000;
+static unsigned long tf_prev_temp_jiffies;
 
 enum tf_state {
 	TF_STATE_CHARGE = 0,	/* full max_current_ua */
@@ -100,7 +103,22 @@ static void tf_apply_profile(const struct pc_profile_data *cfg)
 
 static void tf_record_temp_mc(int temp_mc)
 {
+	unsigned long now = jiffies;
+	unsigned long dt_ms;
 	int old;
+
+	if (atomic_read(&tf_metrics_valid) && tf_prev_temp_jiffies) {
+		dt_ms = jiffies_to_msecs(now - tf_prev_temp_jiffies);
+		if (dt_ms >= 2000UL && dt_ms <= 60000UL) {
+			s64 rate = div64_s64((s64)(temp_mc - tf_prev_temp_mc) *
+					     10000LL, (s64)dt_ms);
+
+			atomic_set(&tf_temp_rate_mc,
+				   (int)clamp_t(s64, rate, -10000LL, 10000LL));
+		}
+	}
+	tf_prev_temp_mc = temp_mc;
+	tf_prev_temp_jiffies = now;
 
 	atomic_set(&tf_state_temp_mc, temp_mc);
 	do {
@@ -223,6 +241,14 @@ unsigned int pulsecore_thermflow_headroom(void)
 	start_mc = READ_ONCE(temp_ramp_start_mc);
 	throttle_mc = READ_ONCE(temp_throttle_mc);
 	cutoff_mc = READ_ONCE(temp_cutoff_mc);
+
+	/*
+	 * ThermalPredict: if battery is heating sharply (>= +1.5 C / 10s)
+	 * while already above start_mc + 1 C, add a smooth +1.5 C predictive
+	 * lead so boosts taper gently before hitting vendor thermald's cliff.
+	 */
+	if (temp_mc >= start_mc + 1000 && atomic_read(&tf_temp_rate_mc) >= 1500)
+		temp_mc += 1500;
 
 	if (temp_mc <= start_mc)
 		return PC_FP_ONE;
@@ -406,11 +432,12 @@ int tf_telemetry_snprint(char *buf, size_t size)
 		st = TF_STATE_CHARGE;
 
 	return scnprintf(buf, size,
-			 "tf_enabled=%d\ntf_state=%s\ntf_temp_mc=%d\ntf_peak_temp_mc=%d\ntf_soc=%d\ntf_current_ua=%d\ntf_headroom=%u\ntf_bypass=%d\ntf_cap=%d\ntf_clamped=%lld\n",
+			 "tf_enabled=%d\ntf_state=%s\ntf_temp_mc=%d\ntf_peak_temp_mc=%d\ntf_temp_rate_mc=%d\ntf_soc=%d\ntf_current_ua=%d\ntf_headroom=%u\ntf_bypass=%d\ntf_cap=%d\ntf_clamped=%lld\n",
 			 atomic_read(&tf_enabled),
 			 tf_state_names[st],
 			 atomic_read(&tf_state_temp_mc),
 			 atomic_read(&tf_peak_temp_mc),
+			 atomic_read(&tf_temp_rate_mc),
 			 atomic_read(&tf_state_soc),
 			 atomic_read(&tf_state_current),
 			 pulsecore_thermflow_headroom(),

@@ -33,6 +33,7 @@
 #define PGOV_IOWAIT_MIN		(SCHED_CAPACITY_SCALE / 8)
 #define PGOV_SLOPE_WINDOW_NS	(16ULL * NSEC_PER_MSEC)
 #define PGOV_IDLE_RESET_MULT	2
+#define PGOV_MAX_POLICIES	4U
 
 struct pgov_tunables {
 	struct gov_attr_set	attr_set;
@@ -90,7 +91,10 @@ static DEFINE_PER_CPU(unsigned long, pgov_stat_ups);
 static DEFINE_PER_CPU(unsigned long, pgov_stat_downs);
 static DEFINE_PER_CPU(unsigned long, pgov_stat_reflex);
 static DEFINE_PER_CPU(unsigned long, pgov_stat_leads);
+static DEFINE_PER_CPU(unsigned long, pgov_stat_kicks);
 static atomic_t pgov_active_policies = ATOMIC_INIT(0);
+static struct pgov_policy __rcu *pgov_active_list[PGOV_MAX_POLICIES];
+static atomic_long_t pgov_last_kick_jiffies = ATOMIC_LONG_INIT(0);
 
 static DEFINE_MUTEX(pgov_global_lock);
 static struct pgov_tunables *pgov_global_tunables;
@@ -131,6 +135,8 @@ static inline bool pgov_task_is_top_app(struct task_struct *p)
 {
 	if (!p || (p->flags & (PF_KTHREAD | PF_EXITING)))
 		return false;
+	if (pulsecore_is_render_thread(p))
+		return true;
 	if (p->policy == SCHED_BATCH || p->policy == SCHED_IDLE)
 		return false;
 	if (task_nice(p) >= 5)
@@ -513,9 +519,73 @@ static void pgov_irq_work(struct irq_work *irq_work)
 	kthread_queue_work(&pg_policy->worker, &pg_policy->work);
 }
 
+/*
+ * PulseKick (v1.0.0): IRQ-safe, lock-free proactive cross-cluster frequency
+ * pre-warm triggered on touch-down and cold app launch so the 2x Cortex-A75
+ * big cluster is ALREADY spun up before RenderThread's first instruction!
+ */
+void pulsecore_pulsegov_kick(unsigned int util_floor)
+{
+	unsigned long now = jiffies;
+	unsigned long last = (unsigned long)atomic_long_read(&pgov_last_kick_jiffies);
+	unsigned long min_gap = max_t(unsigned long, msecs_to_jiffies(8), 1UL);
+	unsigned int budget, eff_floor, i;
+
+	if (!util_floor || !atomic_read(&pgov_active_policies))
+		return;
+	if (!time_after_eq(now, last + min_gap))
+		return;
+
+	budget = pgov_budget_scale();
+	if (!budget)
+		return;
+	eff_floor = (min(util_floor, 1024U) * budget) >> 10;
+	if (!eff_floor)
+		return;
+
+	if (atomic_long_cmpxchg(&pgov_last_kick_jiffies, (long)last,
+				(long)now) != (long)last)
+		return;
+
+	rcu_read_lock();
+	for (i = 0; i < PGOV_MAX_POLICIES; i++) {
+		struct pgov_policy *pg_policy = rcu_dereference(pgov_active_list[i]);
+		struct cpufreq_policy *policy;
+		unsigned long flags;
+		unsigned int raw_f, target;
+
+		if (!pg_policy)
+			continue;
+
+		if (!raw_spin_trylock_irqsave(&pg_policy->update_lock, flags))
+			continue;
+
+		policy = pg_policy->policy;
+		raw_f = (unsigned int)div64_u64((u64)policy->cpuinfo.max_freq *
+						(u64)eff_floor, 1024ULL);
+		raw_f = clamp(raw_f, policy->min, policy->max);
+		target = cpufreq_driver_resolve_freq(policy, raw_f);
+
+		if (target > pg_policy->next_freq) {
+			pg_policy->next_freq = target;
+			pg_policy->cached_raw_freq = raw_f;
+			pg_policy->last_freq_update_time = ktime_get_ns();
+			if (!policy->fast_switch_enabled &&
+			    !pg_policy->work_in_progress) {
+				pg_policy->work_in_progress = true;
+				irq_work_queue(&pg_policy->irq_work);
+			}
+			raw_cpu_inc(pgov_stat_kicks);
+		}
+		raw_spin_unlock_irqrestore(&pg_policy->update_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(pulsecore_pulsegov_kick);
+
 int pulsecore_pulsegov_telemetry(char *buf, size_t size)
 {
-	unsigned long ups = 0, downs = 0, reflex = 0, leads = 0;
+	unsigned long ups = 0, downs = 0, reflex = 0, leads = 0, kicks = 0;
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
@@ -523,12 +593,13 @@ int pulsecore_pulsegov_telemetry(char *buf, size_t size)
 		downs += per_cpu(pgov_stat_downs, cpu);
 		reflex += per_cpu(pgov_stat_reflex, cpu);
 		leads += per_cpu(pgov_stat_leads, cpu);
+		kicks += per_cpu(pgov_stat_kicks, cpu);
 	}
 
 	return scnprintf(buf, size,
-			 "pgov_policies=%d\npgov_ups=%lu\npgov_downs=%lu\npgov_reflex=%lu\npgov_leads=%lu\n",
+			 "pgov_policies=%d\npgov_ups=%lu\npgov_downs=%lu\npgov_reflex=%lu\npgov_leads=%lu\npgov_kicks=%lu\n",
 			 atomic_read(&pgov_active_policies),
-			 ups, downs, reflex, leads);
+			 ups, downs, reflex, leads, kicks);
 }
 EXPORT_SYMBOL_GPL(pulsecore_pulsegov_telemetry);
 
@@ -795,6 +866,15 @@ static int pgov_start(struct cpufreq_policy *policy)
 					     pgov_update_single);
 	}
 
+	mutex_lock(&pgov_global_lock);
+	for (cpu = 0; cpu < PGOV_MAX_POLICIES; cpu++) {
+		if (!rcu_access_pointer(pgov_active_list[cpu])) {
+			rcu_assign_pointer(pgov_active_list[cpu], pg_policy);
+			break;
+		}
+	}
+	mutex_unlock(&pgov_global_lock);
+
 	atomic_inc(&pgov_active_policies);
 	return 0;
 }
@@ -805,6 +885,15 @@ static void pgov_stop(struct cpufreq_policy *policy)
 	unsigned int cpu;
 
 	atomic_dec(&pgov_active_policies);
+
+	mutex_lock(&pgov_global_lock);
+	for (cpu = 0; cpu < PGOV_MAX_POLICIES; cpu++) {
+		if (rcu_access_pointer(pgov_active_list[cpu]) == pg_policy) {
+			RCU_INIT_POINTER(pgov_active_list[cpu], NULL);
+			break;
+		}
+	}
+	mutex_unlock(&pgov_global_lock);
 
 	for_each_cpu(cpu, policy->cpus)
 		cpufreq_remove_update_util_hook(cpu);
