@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v0.8.0)
+ * PulseCore - public kernel hook API (v0.9.0)
  *
- * Seven coordinated, KMI-safe Android QoL subsystems with zero-overhead
- * compile-time no-op stubs when disabled:
+ * Seven coordinated, KMI-safe Android QoL subsystems + PulseGov custom
+ * scheduler-driven CPUFreq governor, with zero-overhead compile-time no-op
+ * stubs when disabled:
  *   ThermFlow, MemPulse (+CompactGuard, SwapFlow, SlabShield), MemSched
- *   (+EEVDF latency & CASS), FramePulse (+LaunchPulse), IOFlow (+iowait gate,
- *   WriteFlow), BinderPulse, and PulseGuard (self-healing stability supervisor).
+ *   (+EEVDF latency & CASS), FramePulse (+LaunchPulse & CASS Turbo),
+ *   IOFlow (+iowait gate, WriteFlow), BinderPulse, PulseGuard, and PulseGov.
  */
 #ifndef _LINUX_PULSECORE_H
 #define _LINUX_PULSECORE_H
@@ -14,7 +15,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"0.8.0"
+#define PULSECORE_VERSION	"0.9.0"
 
 struct task_struct;
 struct power_supply;
@@ -26,7 +27,26 @@ enum pulsecore_profile {
 	PC_PROFILE_SMOOTH,
 	PC_PROFILE_BYPASS,
 	PC_PROFILE_GAMING,
+	PC_PROFILE_ULTRA,
 	PC_PROFILE_MAX,
+};
+
+struct pulsecore_gov_params {
+	unsigned int up_rate_limit_us;
+	unsigned int down_rate_limit_us;
+	int big_margin;
+	int little_margin;
+	unsigned int slope_gain;	/* 0..256 PELT acceleration lead */
+	unsigned int big_knee_pct;	/* 40..95% big-core snap knee */
+	unsigned int fg_floor_util;	/* 0..1024 sustained top-app floor */
+};
+
+struct pulsecore_gpu_params {
+	unsigned int upthreshold;	/* 40..95% busy -> step up */
+	unsigned int downdiff;		/* 5..30% hysteresis band */
+	unsigned int slope_gain;	/* 0..256 GPU load derivative lead */
+	unsigned int hold_ms;		/* 0..200 ms frame-drop anti-yo-yo hold */
+	unsigned int floor_pct;		/* 0..90% interactive GPU floor */
 };
 
 enum pulsecore_subsys {
@@ -48,6 +68,9 @@ const char *pulsecore_profile_name(enum pulsecore_profile p);
 /* Unified CASS placement helpers (combine LaunchPulse, BinderPulse, MemSched). */
 unsigned int pulsecore_cass_uclamp_min(struct task_struct *p);
 bool pulsecore_cass_prefer_little(struct task_struct *p);
+void pulsecore_get_gov_params(struct pulsecore_gov_params *out);
+void pulsecore_get_gpu_params(struct pulsecore_gpu_params *out);
+unsigned int pulsecore_profile_gen(void);
 
 static inline int pulsecore_decidegc_to_mc(int decidegc)
 {
@@ -71,11 +94,53 @@ static inline bool pulsecore_cass_prefer_little(struct task_struct *p)
 {
 	return false;
 }
+static inline void pulsecore_get_gov_params(struct pulsecore_gov_params *out)
+{
+	if (!out)
+		return;
+	out->up_rate_limit_us = 1000;
+	out->down_rate_limit_us = 8000;
+	out->big_margin = 22;
+	out->little_margin = 16;
+	out->slope_gain = 96;
+	out->big_knee_pct = 75;
+	out->fg_floor_util = 0;
+}
+static inline void pulsecore_get_gpu_params(struct pulsecore_gpu_params *out)
+{
+	if (!out)
+		return;
+	out->upthreshold = 80;
+	out->downdiff = 12;
+	out->slope_gain = 96;
+	out->hold_ms = 40;
+	out->floor_pct = 35;
+}
+static inline unsigned int pulsecore_profile_gen(void) { return 0; }
 static inline int pulsecore_decidegc_to_mc(int decidegc)
 {
 	return decidegc * 100;
 }
 #endif /* CONFIG_PULSECORE */
+
+/* ---- PulseGov & PulseGPU (custom CPU & GPU governors telemetry) ---- */
+#ifdef CONFIG_CPU_FREQ_GOV_PULSEGOV
+int pulsecore_pulsegov_telemetry(char *buf, size_t size);
+#else
+static inline int pulsecore_pulsegov_telemetry(char *buf, size_t size)
+{
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_DEVFREQ_GOV_PULSEGPU
+int pulsecore_pulsegpu_telemetry(char *buf, size_t size);
+#else
+static inline int pulsecore_pulsegpu_telemetry(char *buf, size_t size)
+{
+	return 0;
+}
+#endif
 
 /* ---- ThermFlow (power_supply hook + thermal headroom) ---- */
 #ifdef CONFIG_PULSECORE_THERMFLOW

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore (v0.8.0) - internal shared types, profile table, telemetry, and
+ * PulseCore (v0.9.0) - internal shared types, profile table, telemetry, and
  * subsystem lifecycle. Internal to drivers/pulsecore/.
  */
 #ifndef _PULSECORE_INTERNAL_H
@@ -54,6 +54,7 @@ struct pc_profile_data {
 	unsigned int fp_util_clamp_min;
 	unsigned int fp_launch_util_min;
 	unsigned int fp_launch_cass_uclamp;
+	unsigned int fp_fg_cass_uclamp;
 	unsigned int fp_devfreq_floor_pct;
 	unsigned int fp_idle_latency_cap_us;
 	bool fp_thermal_derate;
@@ -64,6 +65,9 @@ struct pc_profile_data {
 	unsigned int bp_boost_ms;
 	unsigned int bp_util_floor;
 	unsigned int bp_cass_uclamp_min;
+	/* PulseGov & PulseGPU */
+	struct pulsecore_gov_params pgov;
+	struct pulsecore_gpu_params pgpu;
 };
 
 extern const struct pc_profile_data pc_profiles[PC_PROFILE_MAX];

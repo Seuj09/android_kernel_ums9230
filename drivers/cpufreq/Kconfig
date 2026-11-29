@@ -236,6 +236,18 @@ config CPU_FREQ_GOV_SCHEDUTIL
 
 	  If in doubt, say N.
 
+config CPU_FREQ_GOV_PULSEGOV
+	bool "'pulsegov' PulseCore scheduler-driven cpufreq governor"
+	depends on CPU_FREQ && SMP && CPU_FREQ_GOV_SCHEDUTIL && PULSECORE
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  Scheduler-driven big.LITTLE cpufreq governor integrated with
+	  PulseCore: PELT acceleration predictor (PulseLead), dual-cluster
+	  shaping (ClusterMorph), asymmetric up/down rate limiting with
+	  zero-delay touch/launch/Binder bypass (ReflexRamp), and thermal/
+	  stability self-scaling via ThermFlow and PulseGuard.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT

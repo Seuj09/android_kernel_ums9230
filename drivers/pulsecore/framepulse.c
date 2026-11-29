@@ -32,10 +32,11 @@ static unsigned int launch_boost_ms	= 450;
 static unsigned int util_clamp_min	= 256;	/* per-1024 touch util floor */
 static unsigned int launch_util_min	= 460;	/* per-1024 launch util floor */
 static unsigned int launch_cass_uclamp	= 560;	/* CASS virtual uclamp.min */
+static unsigned int fg_cass_uclamp;		/* CASS Turbo continuous FG */
 static unsigned int devfreq_floor_pct	= 35;	/* percent of [min..max] */
 static unsigned int idle_latency_cap_us	= 300;	/* max cpuidle exit latency */
 
-/* Wrap-safe jiffies stamps (written lock-free, read lock-free). */
+/* Wrap-safe jiffies stamps (written lock-free, ordered with fp_has_touched). */
 static unsigned long fp_boost_until_jiffies;
 static unsigned long fp_launch_until_jiffies;
 static unsigned long fp_last_touch_jiffies;
@@ -53,6 +54,7 @@ static void fp_apply_profile(const struct pc_profile_data *cfg)
 	WRITE_ONCE(util_clamp_min, cfg->fp_util_clamp_min);
 	WRITE_ONCE(launch_util_min, cfg->fp_launch_util_min);
 	WRITE_ONCE(launch_cass_uclamp, cfg->fp_launch_cass_uclamp);
+	WRITE_ONCE(fg_cass_uclamp, cfg->fp_fg_cass_uclamp);
 	WRITE_ONCE(devfreq_floor_pct, cfg->fp_devfreq_floor_pct);
 	WRITE_ONCE(idle_latency_cap_us, cfg->fp_idle_latency_cap_us);
 	atomic_set(&fp_thermal_derate, cfg->fp_thermal_derate ? 1 : 0);
@@ -63,20 +65,22 @@ static inline void fp_arm_window(unsigned int ms)
 	unsigned long now = jiffies;
 	unsigned long until = now + msecs_to_jiffies(ms);
 	unsigned long prev_until = READ_ONCE(fp_boost_until_jiffies);
-	bool first = !atomic_read(&fp_has_touched);
+	bool first = !atomic_read_acquire(&fp_has_touched);
 
 	if (!ms)
 		return;
 
 	WRITE_ONCE(fp_last_touch_jiffies, now);
-	if (first)
-		atomic_set(&fp_has_touched, 1);
 
 	if (first || !time_before(now, prev_until))
 		raw_cpu_inc(fp_boost_events);
 
 	if (first || !time_before(now, prev_until) || time_after(until, prev_until))
 		WRITE_ONCE(fp_boost_until_jiffies, until);
+
+	/* Release barrier pairs with acquire readers so timestamps are visible. */
+	if (first)
+		atomic_set_release(&fp_has_touched, 1);
 }
 
 /*
@@ -130,7 +134,7 @@ void pulsecore_framepulse_on_fork(struct task_struct *parent,
 	if (!pc_running() || !atomic_read(&fp_enabled) ||
 	    !atomic_read(&fp_launch_enabled) || !parent || !child)
 		return;
-	if (!atomic_read(&fp_has_touched))
+	if (!atomic_read_acquire(&fp_has_touched))
 		return;
 	if (pulsecore_guard_is_degraded())
 		return;
@@ -175,7 +179,7 @@ bool pulsecore_framepulse_boost_active(void)
 		return false;
 	if (pulsecore_framepulse_launch_active())
 		return true;
-	if (!atomic_read(&fp_has_touched))
+	if (!atomic_read_acquire(&fp_has_touched))
 		return false;
 	return time_before(jiffies, READ_ONCE(fp_boost_until_jiffies));
 }
@@ -183,7 +187,7 @@ EXPORT_SYMBOL_GPL(pulsecore_framepulse_boost_active);
 
 static inline unsigned int fp_apply_derate(unsigned int val)
 {
-	unsigned int gscale, headroom = PC_FP_ONE;
+	unsigned int gscale, headroom = PC_FP_ONE, eff;
 
 	if (!val)
 		return 0;
@@ -192,10 +196,12 @@ static inline unsigned int fp_apply_derate(unsigned int val)
 		return 0;
 	if (atomic_read(&fp_thermal_derate))
 		headroom = pulsecore_thermflow_headroom();
-	return (unsigned int)(((u64)val * headroom * gscale) >> 20);
+	/* Use tightest constraint (avoid harsh double-squaring in guarded mode). */
+	eff = min(headroom, gscale);
+	return (unsigned int)(((u64)val * eff) >> 10);
 }
 
-/* Called by schedutil (sugov_get_util): per-1024 utilization floor; 0 = off. */
+/* Called by schedutil/PulseGov: per-1024 utilization floor; 0 = off. */
 unsigned int pulsecore_framepulse_util_floor(void)
 {
 	if (pulsecore_framepulse_launch_active())
@@ -207,23 +213,41 @@ unsigned int pulsecore_framepulse_util_floor(void)
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_util_floor);
 
-/* Called by CASS (cass_best_cpu): steers newly launching app onto big cores. */
+/*
+ * Called by CASS (cass_best_cpu):
+ * 1. During LaunchPulse: steers newly launching app & top-app onto big cores.
+ * 2. CASS Turbo (fg_cass_uclamp > 0 in smooth/gaming/ultra): continuously gives
+ *    active top-app foreground threads (oom_score_adj == 0, nice < 5) a soft
+ *    CASS big-core preference, automatically derated by ThermFlow/PulseGuard.
+ */
 unsigned int pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
 {
-	pid_t lpid;
+	unsigned int uc = 0;
 
-	if (!p || !pulsecore_framepulse_launch_active())
+	if (!pc_running() || !atomic_read(&fp_enabled) || !p)
 		return 0;
 	if (p->flags & (PF_KTHREAD | PF_EXITING))
 		return 0;
 
-	lpid = (pid_t)atomic_read(&fp_launch_pid);
-	if (p->pid == lpid || p->tgid == lpid ||
-	    (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
-	     task_nice(p) < 5))
-		return fp_apply_derate(READ_ONCE(launch_cass_uclamp));
+	if (pulsecore_framepulse_launch_active()) {
+		pid_t lpid = (pid_t)atomic_read(&fp_launch_pid);
 
-	return 0;
+		if (p->pid == lpid || p->tgid == lpid ||
+		    (likely(p->signal) &&
+		     READ_ONCE(p->signal->oom_score_adj) == 0 &&
+		     task_nice(p) < 5))
+			uc = READ_ONCE(launch_cass_uclamp);
+	}
+
+	if (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
+	    task_nice(p) < 5) {
+		unsigned int fg_uc = READ_ONCE(fg_cass_uclamp);
+
+		if (fg_uc > uc)
+			uc = fg_uc;
+	}
+
+	return uc ? fp_apply_derate(uc) : 0;
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_cass_uclamp_min);
 
@@ -392,6 +416,7 @@ FP_UINT_RW(launch_boost_ms, launch_boost_ms, 1500)
 FP_UINT_RW(util_clamp_min, util_clamp_min, 1024)
 FP_UINT_RW(launch_util_min, launch_util_min, 1024)
 FP_UINT_RW(launch_cass_uclamp, launch_cass_uclamp, 1024)
+FP_UINT_RW(fg_cass_uclamp, fg_cass_uclamp, 1024)
 FP_UINT_RW(devfreq_floor_pct, devfreq_floor_pct, 100)
 FP_UINT_RW(idle_latency_cap_us, idle_latency_cap_us, 10000)
 
@@ -407,6 +432,7 @@ static struct attribute *fp_attrs[] = {
 	&fp_attr_util_clamp_min.attr,
 	&fp_attr_launch_util_min.attr,
 	&fp_attr_launch_cass_uclamp.attr,
+	&fp_attr_fg_cass_uclamp.attr,
 	&fp_attr_devfreq_floor_pct.attr,
 	&fp_attr_idle_latency_cap_us.attr,
 	&fp_attr_stats.attr,

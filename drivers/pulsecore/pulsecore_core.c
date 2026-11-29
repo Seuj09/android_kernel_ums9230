@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore core (v0.8.0): /sys/kernel/pulsecore/ registry, live 5-profile
- * state machine, unified CASS steering helpers, late_initcall safe activation,
- * and unified telemetry snapshot across all 7 subsystems.
+ * PulseCore core (v0.9.0): /sys/kernel/pulsecore/ registry, live 6-profile
+ * state machine (balanced, battery, smooth, bypass, gaming, ultra), unified
+ * CASS steering helpers, PulseGov & PulseGPU parameter sync, late_initcall
+ * safe activation, and unified single-syscall telemetry snapshot.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -14,7 +15,7 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("PulseCore");
-MODULE_DESCRIPTION("PulseCore kernel QoL & stability engine (v" PULSECORE_VERSION ")");
+MODULE_DESCRIPTION("PulseCore kernel QoL, governor & stability engine (v" PULSECORE_VERSION ")");
 
 #define PC_ROOT_NAME	"pulsecore"
 
@@ -22,6 +23,7 @@ struct kobject *pc_root_kobj;
 /* Stay dormant during early boot until late_initcall finishes all subsystem init. */
 static atomic_t pc_state_enabled = ATOMIC_INIT(0);
 static atomic_t pc_state_profile = ATOMIC_INIT(PC_PROFILE_BALANCED);
+static atomic_t pc_state_prof_gen = ATOMIC_INIT(1);
 
 const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 	[PC_PROFILE_BALANCED] = {
@@ -45,6 +47,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.fp_util_clamp_min	= 256,
 		.fp_launch_util_min	= 460,
 		.fp_launch_cass_uclamp	= 560,
+		.fp_fg_cass_uclamp	= 0,
 		.fp_devfreq_floor_pct	= 35,
 		.fp_idle_latency_cap_us	= 300,
 		.fp_thermal_derate	= true,
@@ -53,6 +56,22 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.bp_boost_ms		= 25,
 		.bp_util_floor		= 256,
 		.bp_cass_uclamp_min	= 520,
+		.pgov = {
+			.up_rate_limit_us	= 1000,
+			.down_rate_limit_us	= 8000,
+			.big_margin		= 22,
+			.little_margin		= 16,
+			.slope_gain		= 96,
+			.big_knee_pct		= 75,
+			.fg_floor_util		= 0,
+		},
+		.pgpu = {
+			.upthreshold		= 80,
+			.downdiff		= 12,
+			.slope_gain		= 96,
+			.hold_ms		= 40,
+			.floor_pct		= 35,
+		},
 	},
 	[PC_PROFILE_BATTERY] = {
 		.tf_max_current_ua	= 1500000,
@@ -75,6 +94,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.fp_util_clamp_min	= 128,
 		.fp_launch_util_min	= 280,
 		.fp_launch_cass_uclamp	= 0,
+		.fp_fg_cass_uclamp	= 0,
 		.fp_devfreq_floor_pct	= 15,
 		.fp_idle_latency_cap_us	= 0,
 		.fp_thermal_derate	= true,
@@ -83,6 +103,22 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.bp_boost_ms		= 15,
 		.bp_util_floor		= 160,
 		.bp_cass_uclamp_min	= 0,
+		.pgov = {
+			.up_rate_limit_us	= 2000,
+			.down_rate_limit_us	= 4000,
+			.big_margin		= 12,
+			.little_margin		= 8,
+			.slope_gain		= 0,
+			.big_knee_pct		= 85,
+			.fg_floor_util		= 0,
+		},
+		.pgpu = {
+			.upthreshold		= 88,
+			.downdiff		= 8,
+			.slope_gain		= 0,
+			.hold_ms		= 15,
+			.floor_pct		= 15,
+		},
 	},
 	[PC_PROFILE_SMOOTH] = {
 		.tf_max_current_ua	= 1900000,
@@ -99,20 +135,37 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.ms_penalty_scale	= 1280,
 		.ms_protect_fg_preempt	= true,
 		.ms_bg_little_contain	= true,
-		.fp_input_boost_ms	= 130,
-		.fp_scroll_boost_ms	= 160,
-		.fp_launch_boost_ms	= 600,
-		.fp_util_clamp_min	= 410,
-		.fp_launch_util_min	= 614,
-		.fp_launch_cass_uclamp	= 640,
-		.fp_devfreq_floor_pct	= 55,
-		.fp_idle_latency_cap_us	= 150,
+		.fp_input_boost_ms	= 135,
+		.fp_scroll_boost_ms	= 170,
+		.fp_launch_boost_ms	= 620,
+		.fp_util_clamp_min	= 448,
+		.fp_launch_util_min	= 640,
+		.fp_launch_cass_uclamp	= 660,
+		.fp_fg_cass_uclamp	= 384,
+		.fp_devfreq_floor_pct	= 60,
+		.fp_idle_latency_cap_us	= 120,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 200,
-		.io_bg_ra_cap_pct	= 50,
+		.io_bg_ra_cap_pct	= 45,
 		.bp_boost_ms		= 35,
 		.bp_util_floor		= 384,
-		.bp_cass_uclamp_min	= 600,
+		.bp_cass_uclamp_min	= 620,
+		.pgov = {
+			.up_rate_limit_us	= 250,
+			.down_rate_limit_us	= 16000,
+			.big_margin		= 30,
+			.little_margin		= 22,
+			.slope_gain		= 144,
+			.big_knee_pct		= 66,
+			.fg_floor_util		= 224,
+		},
+		.pgpu = {
+			.upthreshold		= 70,
+			.downdiff		= 16,
+			.slope_gain		= 144,
+			.hold_ms		= 65,
+			.floor_pct		= 60,
+		},
 	},
 	[PC_PROFILE_BYPASS] = {
 		.tf_max_current_ua	= 2000000,
@@ -135,6 +188,7 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.fp_util_clamp_min	= 384,
 		.fp_launch_util_min	= 560,
 		.fp_launch_cass_uclamp	= 600,
+		.fp_fg_cass_uclamp	= 0,
 		.fp_devfreq_floor_pct	= 50,
 		.fp_idle_latency_cap_us	= 200,
 		.fp_thermal_derate	= true,
@@ -143,6 +197,22 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.bp_boost_ms		= 30,
 		.bp_util_floor		= 320,
 		.bp_cass_uclamp_min	= 560,
+		.pgov = {
+			.up_rate_limit_us	= 500,
+			.down_rate_limit_us	= 12000,
+			.big_margin		= 26,
+			.little_margin		= 18,
+			.slope_gain		= 112,
+			.big_knee_pct		= 72,
+			.fg_floor_util		= 128,
+		},
+		.pgpu = {
+			.upthreshold		= 75,
+			.downdiff		= 14,
+			.slope_gain		= 112,
+			.hold_ms		= 50,
+			.floor_pct		= 50,
+		},
 	},
 	[PC_PROFILE_GAMING] = {
 		.tf_max_current_ua	= 1800000,
@@ -163,21 +233,85 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.fp_scroll_boost_ms	= 180,
 		.fp_launch_boost_ms	= 650,
 		.fp_util_clamp_min	= 512,
-		.fp_launch_util_min	= 680,
-		.fp_launch_cass_uclamp	= 680,
-		.fp_devfreq_floor_pct	= 65,
-		.fp_idle_latency_cap_us	= 100,
+		.fp_launch_util_min	= 700,
+		.fp_launch_cass_uclamp	= 700,
+		.fp_fg_cass_uclamp	= 520,
+		.fp_devfreq_floor_pct	= 70,
+		.fp_idle_latency_cap_us	= 80,
 		.fp_thermal_derate	= true,
 		.io_fg_ra_boost_pct	= 200,
 		.io_bg_ra_cap_pct	= 35,
 		.bp_boost_ms		= 40,
-		.bp_util_floor		= 410,
-		.bp_cass_uclamp_min	= 640,
+		.bp_util_floor		= 448,
+		.bp_cass_uclamp_min	= 660,
+		.pgov = {
+			.up_rate_limit_us	= 0,
+			.down_rate_limit_us	= 20000,
+			.big_margin		= 34,
+			.little_margin		= 24,
+			.slope_gain		= 160,
+			.big_knee_pct		= 62,
+			.fg_floor_util		= 384,
+		},
+		.pgpu = {
+			.upthreshold		= 62,
+			.downdiff		= 18,
+			.slope_gain		= 176,
+			.hold_ms		= 90,
+			.floor_pct		= 70,
+		},
+	},
+	[PC_PROFILE_ULTRA] = {
+		.tf_max_current_ua	= 2000000,
+		.tf_throttle_current_ua	= 1100000,
+		.tf_bypass_current_ua	= 2000000,
+		.tf_charge_cap		= false,
+		.tf_hw_bypass		= false,
+		.mp_swappiness_bias	= 25,
+		.mp_mglru_min_ttl_ms	= 2500,
+		.mp_touch_ttl_boost_ms	= 500,
+		.mp_fg_chain_depth	= 4,
+		.mp_fg_swap_cluster	= 3,
+		.mp_zram_comp		= "lz4kd",
+		.ms_penalty_scale	= 1536,
+		.ms_protect_fg_preempt	= true,
+		.ms_bg_little_contain	= true,
+		.fp_input_boost_ms	= 160,
+		.fp_scroll_boost_ms	= 200,
+		.fp_launch_boost_ms	= 750,
+		.fp_util_clamp_min	= 600,
+		.fp_launch_util_min	= 820,
+		.fp_launch_cass_uclamp	= 768,
+		.fp_fg_cass_uclamp	= 580,
+		.fp_devfreq_floor_pct	= 80,
+		.fp_idle_latency_cap_us	= 50,
+		.fp_thermal_derate	= true,
+		.io_fg_ra_boost_pct	= 225,
+		.io_bg_ra_cap_pct	= 25,
+		.bp_boost_ms		= 45,
+		.bp_util_floor		= 512,
+		.bp_cass_uclamp_min	= 700,
+		.pgov = {
+			.up_rate_limit_us	= 0,
+			.down_rate_limit_us	= 24000,
+			.big_margin		= 40,
+			.little_margin		= 28,
+			.slope_gain		= 192,
+			.big_knee_pct		= 58,
+			.fg_floor_util		= 480,
+		},
+		.pgpu = {
+			.upthreshold		= 55,
+			.downdiff		= 20,
+			.slope_gain		= 208,
+			.hold_ms		= 110,
+			.floor_pct		= 80,
+		},
 	},
 };
 
 static const char * const pc_profile_names[PC_PROFILE_MAX] = {
-	"balanced", "battery", "smooth", "bypass", "gaming",
+	"balanced", "battery", "smooth", "bypass", "gaming", "ultra",
 };
 
 struct pc_subsys_node pc_subsystems[PC_SUBSYS_MAX] = {
@@ -220,9 +354,39 @@ const char *pulsecore_profile_name(enum pulsecore_profile p)
 }
 EXPORT_SYMBOL_GPL(pulsecore_profile_name);
 
+void pulsecore_get_gov_params(struct pulsecore_gov_params *out)
+{
+	enum pulsecore_profile p = pulsecore_profile();
+
+	if (!out)
+		return;
+	if (p < 0 || p >= PC_PROFILE_MAX)
+		p = PC_PROFILE_BALANCED;
+	*out = pc_profiles[p].pgov;
+}
+EXPORT_SYMBOL_GPL(pulsecore_get_gov_params);
+
+void pulsecore_get_gpu_params(struct pulsecore_gpu_params *out)
+{
+	enum pulsecore_profile p = pulsecore_profile();
+
+	if (!out)
+		return;
+	if (p < 0 || p >= PC_PROFILE_MAX)
+		p = PC_PROFILE_BALANCED;
+	*out = pc_profiles[p].pgpu;
+}
+EXPORT_SYMBOL_GPL(pulsecore_get_gpu_params);
+
+unsigned int pulsecore_profile_gen(void)
+{
+	return (unsigned int)atomic_read(&pc_state_prof_gen);
+}
+EXPORT_SYMBOL_GPL(pulsecore_profile_gen);
+
 /*
  * Unified CASS virtual uclamp.min floor for critical-path wakes
- * (BinderPulse sync IPC + LaunchPulse cold app launch).
+ * (BinderPulse sync IPC + LaunchPulse cold launch + CASS Turbo top-app).
  */
 unsigned int pulsecore_cass_uclamp_min(struct task_struct *p)
 {
@@ -257,6 +421,7 @@ static void pc_apply_profile_all(enum pulsecore_profile p)
 		    pc_subsystems[i].apply_profile)
 			pc_subsystems[i].apply_profile(&pc_profiles[p]);
 	}
+	atomic_inc(&pc_state_prof_gen);
 }
 
 static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *a,
@@ -354,6 +519,8 @@ static ssize_t telemetry_show(struct kobject *kobj, struct kobj_attribute *a,
 	len += io_telemetry_snprint(buf + len, PAGE_SIZE - len);
 	len += bp_telemetry_snprint(buf + len, PAGE_SIZE - len);
 	len += pg_telemetry_snprint(buf + len, PAGE_SIZE - len);
+	len += pulsecore_pulsegov_telemetry(buf + len, PAGE_SIZE - len);
+	len += pulsecore_pulsegpu_telemetry(buf + len, PAGE_SIZE - len);
 	return len;
 }
 
@@ -423,7 +590,7 @@ static int __init pulsecore_core_init(void)
 	smp_wmb();
 	atomic_set(&pc_state_enabled, 1);
 
-	pr_info("PulseCore %s loaded (7 subsystems), profile=%s\n",
+	pr_info("PulseCore %s loaded (7 subsystems + PulseGov/PulseGPU), profile=%s\n",
 		PULSECORE_VERSION, pulsecore_profile_name(pulsecore_profile()));
 	return 0;
 

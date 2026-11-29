@@ -6579,3 +6579,6 @@ CONFIG_CORESIGHT_STM=y
 # CONFIG_SPRD_SHARKL6PRO_CORESIGHT_PHY is not set
 # end of Coresight Physical Layer drivers
 # end of Kernel hacking
+
+CONFIG_CPU_FREQ_GOV_PULSEGOV=y
+CONFIG_DEVFREQ_GOV_PULSEGPU=y

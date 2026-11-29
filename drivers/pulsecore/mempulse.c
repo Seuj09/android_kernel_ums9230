@@ -41,8 +41,21 @@ static char zram_comp_algo[16]		= "lz4kd";
 
 /* Deduplicated foreground-chain ring buffer (lock-free cmpxchg guard). */
 static atomic_t fg_chain_busy		= ATOMIC_INIT(0);
+static atomic_t fg_last_hash		= ATOMIC_INIT(0);
 static char fg_chain[MP_FG_CHAIN_MAX][MP_FG_COMM_LEN];
 static unsigned int fg_chain_pos;
+
+static inline u32 mp_comm_hash(const char *s)
+{
+	u32 h = 2166136261U;
+	int i;
+
+	for (i = 0; i < MP_FG_COMM_LEN - 1 && s[i]; i++) {
+		h ^= (u8)s[i];
+		h *= 16777619U;
+	}
+	return h ? h : 1U;
+}
 
 static DEFINE_PER_CPU(unsigned long, mp_oom_protections);
 static DEFINE_PER_CPU(unsigned long, mp_compact_deferred);
@@ -104,7 +117,8 @@ bool mp_task_in_fg_chain(const char *comm)
  */
 void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 {
-	unsigned int last, pos;
+	unsigned int pos;
+	u32 h;
 	int i;
 
 	if (!pc_running() || !atomic_read(&mp_enabled) || !task)
@@ -112,10 +126,9 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 	if (!READ_ONCE(fg_chain_depth))
 		return;
 
-	/* Fast lock-free check against the most recent entry. */
-	last = (READ_ONCE(fg_chain_pos) + MP_FG_CHAIN_MAX - 1) % MP_FG_CHAIN_MAX;
-	if (fg_chain[last][0] &&
-	    !strncmp(fg_chain[last], task->comm, MP_FG_COMM_LEN - 1))
+	/* Race-free fast-path hash filter (no unlocked string read of fg_chain). */
+	h = mp_comm_hash(task->comm);
+	if ((u32)atomic_read(&fg_last_hash) == h)
 		return;
 
 	if (atomic_cmpxchg_acquire(&fg_chain_busy, 0, 1) != 0)
@@ -124,14 +137,17 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 	/* Deduplicate across the active chain. */
 	for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
 		if (fg_chain[i][0] &&
-		    !strncmp(fg_chain[i], task->comm, MP_FG_COMM_LEN - 1))
+		    !strncmp(fg_chain[i], task->comm, MP_FG_COMM_LEN - 1)) {
+			atomic_set(&fg_last_hash, (int)h);
 			goto out_release;
+		}
 	}
 
 	pos = READ_ONCE(fg_chain_pos);
 	strlcpy(fg_chain[pos], task->comm, MP_FG_COMM_LEN);
 	smp_wmb();
 	WRITE_ONCE(fg_chain_pos, (pos + 1) % MP_FG_CHAIN_MAX);
+	atomic_set(&fg_last_hash, (int)h);
 	raw_cpu_inc(mp_fg_switches);
 
 out_release:

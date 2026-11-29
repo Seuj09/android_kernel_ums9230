@@ -25,7 +25,7 @@
 #include <linux/percpu.h>
 #include "pulsecore_internal.h"
 
-#define BP_SLOTS		8U
+#define BP_SLOTS		16U
 #define BP_SLOT_MASK		(BP_SLOTS - 1U)
 
 struct bp_slot {
@@ -69,7 +69,7 @@ static inline bool bp_pid_active(pid_t pid)
 
 static inline unsigned int bp_effective_scale(unsigned int val)
 {
-	unsigned int headroom, gscale;
+	unsigned int headroom, gscale, eff;
 
 	if (!val)
 		return 0;
@@ -77,7 +77,8 @@ static inline unsigned int bp_effective_scale(unsigned int val)
 	if (!gscale)
 		return 0;
 	headroom = pulsecore_thermflow_headroom();
-	return (unsigned int)(((u64)val * headroom * gscale) >> 20);
+	eff = min(headroom, gscale);
+	return (unsigned int)(((u64)val * eff) >> 10);
 }
 
 static inline bool bp_caller_is_interactive(struct task_struct *caller)
@@ -125,16 +126,27 @@ void pulsecore_binderpulse_on_sync(struct task_struct *caller,
 	now = jiffies;
 	until = now + msecs_to_jiffies(ms);
 
-	/* Refresh existing slot if target is already tracked. */
+	/* Refresh existing slot or claim an expired slot before evicting live ones. */
+	idx = BP_SLOTS;
 	for (i = 0; i < BP_SLOTS; i++) {
-		if (atomic_read(&bp_slots[i].pid) == tpid) {
+		pid_t spid = atomic_read(&bp_slots[i].pid);
+
+		if (spid == tpid) {
 			WRITE_ONCE(bp_slots[i].until_jiffies, until);
 			raw_cpu_inc(bp_stat_boosts);
 			return;
 		}
+		if (idx == BP_SLOTS &&
+		    (spid == 0 || !time_before(now, READ_ONCE(bp_slots[i].until_jiffies))))
+			idx = i;
 	}
 
-	idx = (unsigned int)(atomic_inc_return(&bp_cursor) - 1) & BP_SLOT_MASK;
+	if (idx == BP_SLOTS)
+		idx = (unsigned int)(atomic_inc_return(&bp_cursor) - 1) & BP_SLOT_MASK;
+
+	/* Clear pid before updating expiry so concurrent readers never see a torn pair. */
+	atomic_set(&bp_slots[idx].pid, 0);
+	smp_wmb();
 	WRITE_ONCE(bp_slots[idx].until_jiffies, until);
 	smp_wmb();
 	atomic_set(&bp_slots[idx].pid, tpid);

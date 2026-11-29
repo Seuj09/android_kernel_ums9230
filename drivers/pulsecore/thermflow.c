@@ -58,7 +58,7 @@ static atomic_t tf_state_soc		= ATOMIC_INIT(50);
 static atomic_t tf_state_current	= ATOMIC_INIT(0);
 static atomic_t tf_state_active		= ATOMIC_INIT(0);
 static atomic64_t tf_clamped_writes	= ATOMIC64_INIT(0);
-static unsigned long tf_last_poll_jiffies;
+static atomic_long_t tf_last_poll_jiffies = ATOMIC_LONG_INIT(0);
 
 enum tf_state {
 	TF_STATE_CHARGE = 0,	/* full max_current_ua */
@@ -74,6 +74,20 @@ static const char * const tf_state_names[TF_STATE_MAX] = {
 	"charge", "ramp", "throttle", "cap_hold", "bypass", "cutoff",
 };
 
+static int tf_evaluate(int temp_mc, unsigned int battery_soc_pct,
+		       enum tf_state *out_state);
+
+static void tf_refresh_state_now(void)
+{
+	enum tf_state st;
+
+	if (!atomic_read(&tf_metrics_valid))
+		return;
+	tf_evaluate(atomic_read(&tf_state_temp_mc),
+		    (unsigned int)clamp(atomic_read(&tf_state_soc), 0, 100),
+		    &st);
+}
+
 static void tf_apply_profile(const struct pc_profile_data *cfg)
 {
 	WRITE_ONCE(max_current_ua, cfg->tf_max_current_ua);
@@ -81,6 +95,7 @@ static void tf_apply_profile(const struct pc_profile_data *cfg)
 	WRITE_ONCE(bypass_current_ua, cfg->tf_bypass_current_ua);
 	atomic_set(&tf_charge_cap_en, cfg->tf_charge_cap ? 1 : 0);
 	atomic_set(&tf_hw_bypass_en, cfg->tf_hw_bypass ? 1 : 0);
+	tf_refresh_state_now();
 }
 
 static void tf_record_temp_mc(int temp_mc)
@@ -147,24 +162,26 @@ static void tf_poll_work_fn(struct work_struct *work)
 		tf_record_temp_mc(pulsecore_decidegc_to_mc(temp_decidegc));
 	if (got_soc)
 		atomic_set(&tf_state_soc, soc_pct);
-	if (got_temp || got_soc)
+	if (got_temp || got_soc) {
 		atomic_set(&tf_metrics_valid, 1);
+		tf_refresh_state_now();
+	}
 }
 
 static DECLARE_WORK(tf_poll_work, tf_poll_work_fn);
 
-static void tf_schedule_refresh(void)
+static void tf_schedule_refresh(unsigned long min_interval_jiffies)
 {
 	unsigned long now = jiffies;
-	unsigned long last = READ_ONCE(tf_last_poll_jiffies);
+	unsigned long last = (unsigned long)atomic_long_read(&tf_last_poll_jiffies);
 
 	if (!atomic_read(&tf_active_wq))
 		return;
 
-	if (time_after_eq(now, last + HZ)) {
-		WRITE_ONCE(tf_last_poll_jiffies, now);
+	if (time_after_eq(now, last + min_interval_jiffies) &&
+	    atomic_long_cmpxchg(&tf_last_poll_jiffies, (long)last,
+				(long)now) == (long)last)
 		schedule_work(&tf_poll_work);
-	}
 }
 
 static int tf_psy_notifier_cb(struct notifier_block *nb,
@@ -179,7 +196,7 @@ static int tf_psy_notifier_cb(struct notifier_block *nb,
 	if (!strcmp(psy->desc->name, "battery") ||
 	    !strcmp(psy->desc->name, "sc27xx-fgu") ||
 	    !strcmp(psy->desc->name, "bms"))
-		tf_schedule_refresh();
+		tf_schedule_refresh(HZ);
 
 	return NOTIFY_OK;
 }
@@ -334,7 +351,7 @@ int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 		return 0;
 
 	/* Queue an async refresh (never blocks or acquires psy locks here). */
-	tf_schedule_refresh();
+	tf_schedule_refresh(HZ);
 
 	/* Do not interfere until a real battery reading has been cached. */
 	if (!atomic_read(&tf_metrics_valid))
@@ -380,8 +397,11 @@ EXPORT_SYMBOL_GPL(pulsecore_thermflow_filter_prop);
 
 int tf_telemetry_snprint(char *buf, size_t size)
 {
-	int st = atomic_read(&tf_state_active);
+	int st;
 
+	/* Keep unplugged temperature/SOC readings fresh on telemetry polls. */
+	tf_schedule_refresh(3 * HZ);
+	st = atomic_read(&tf_state_active);
 	if (st < 0 || st >= TF_STATE_MAX)
 		st = TF_STATE_CHARGE;
 
@@ -448,6 +468,7 @@ static ssize_t _name##_store(struct kobject *k, struct kobj_attribute *a, \
 	if (kstrtobool(buf, &v))					\
 		return -EINVAL;						\
 	atomic_set(&_atomic, v ? 1 : 0);				\
+	tf_refresh_state_now();						\
 	return count;							\
 }									\
 static struct kobj_attribute tf_attr_##_name = __ATTR(_name, 0644,	\
@@ -547,7 +568,7 @@ int __init thermflow_init(void)
 {
 	int ret;
 
-	WRITE_ONCE(tf_last_poll_jiffies, jiffies - HZ);
+	atomic_long_set(&tf_last_poll_jiffies, (long)(jiffies - HZ));
 	pc_subsystems[PC_SUBSYS_THERMFLOW].apply_profile = tf_apply_profile;
 	ret = kobject_init_and_add(&pc_subsystems[PC_SUBSYS_THERMFLOW].kobj,
 				   &tf_ktype, pc_root_kobj, "%s",

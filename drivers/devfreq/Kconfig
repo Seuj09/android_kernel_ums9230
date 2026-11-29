@@ -41,6 +41,15 @@ config DEVFREQ_GOV_SIMPLE_ONDEMAND
 	  values that imply the usage rate. A device may provide tuned
 	  values to the governor with data field at devfreq_add_device().
 
+config DEVFREQ_GOV_PULSEGPU
+	bool "PulseGPU (PulseCore closed-loop GPU devfreq governor)"
+	depends on PULSECORE
+	help
+	  Closed-loop devfreq governor for mobile GPUs featuring predictive
+	  FrameLead load velocity, FrameLock anti-yo-yo hold, interactive
+	  FramePulse/LaunchPulse floor coupling, and ThermFlow/PulseGuard
+	  self-scaling. Opt-in per devfreq node; never overrides vendor DVFS.
+
 config SPRD_HW_DEVICE_DVFS_CP
 	tristate "Unisoc CP dvfs driver"
 #	depends on SPRD_SIPC
