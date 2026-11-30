@@ -203,9 +203,12 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		target = (unsigned long)div_u64(a, denom);
 	}
 
-	/* 3. Interactive FramePulse / LaunchPulse floor. */
+	/* 3. Interactive FramePulse / LaunchPulse / Sustained Gaming floor. */
 	interactive = pulsecore_framepulse_boost_active() ||
-		      pulsecore_framepulse_launch_active();
+		      pulsecore_framepulse_launch_active() ||
+		      ((pulsecore_profile() == PC_PROFILE_GAMING ||
+			pulsecore_profile() == PC_PROFILE_ULTRA) &&
+		       busy_pct >= 15U);
 	if (interactive) {
 		floor_f = pgpu_interactive_floor(df, cfg.floor_pct, budget);
 		if (floor_f && target < floor_f) {

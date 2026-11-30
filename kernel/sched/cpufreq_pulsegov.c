@@ -180,14 +180,15 @@ static unsigned long pgov_get_util(struct pgov_cpu *pg_cpu, u64 time,
 	struct rq *rq = cpu_rq(pg_cpu->cpu);
 	unsigned long util_cfs = cpu_util_cfs(rq);
 	unsigned long max = arch_scale_cpu_capacity(pg_cpu->cpu);
-	unsigned long util, floor_util = 0;
+	unsigned long raw_util, util, floor_util = 0;
 	unsigned int budget = pgov_budget_scale();
 	bool reflex = false;
 
 	pg_cpu->max = max;
 	pg_cpu->bw_dl = cpu_bw_dl(rq);
 
-	util = pgov_cpu_util(pg_cpu->cpu, util_cfs, max);
+	raw_util = pgov_cpu_util(pg_cpu->cpu, util_cfs, max);
+	util = raw_util;
 
 	/* 1. PulseLead: PELT acceleration derivative predictor on rising bursts. */
 	if (rq->cfs.h_nr_running > 0 && budget > 0) {
@@ -195,20 +196,21 @@ static unsigned long pgov_get_util(struct pgov_cpu *pg_cpu, u64 time,
 		u64 dt = time - pg_cpu->prev_util_time;
 
 		if (gain && dt > 0 && dt <= PGOV_SLOPE_WINDOW_NS &&
-		    util > pg_cpu->prev_util) {
-			unsigned long du = util - pg_cpu->prev_util;
+		    raw_util > pg_cpu->prev_util) {
+			unsigned long du = raw_util - pg_cpu->prev_util;
 			unsigned long lead = (du * gain) >> 8;
 
 			lead = (lead * budget) >> 10;
 			if (lead > (max >> 2))
 				lead = max >> 2;
 			if (lead) {
-				util = min(max, util + lead);
+				util = min(max, raw_util + lead);
 				raw_cpu_inc(pgov_stat_leads);
 			}
 		}
 	}
-	pg_cpu->prev_util = util;
+	/* Store raw (unboosted) util so consecutive rising ticks don't oscillate. */
+	pg_cpu->prev_util = raw_util;
 	pg_cpu->prev_util_time = time;
 
 	/* 2. FramePulse + LaunchPulse + BinderPulse + Top-App sustained floor. */

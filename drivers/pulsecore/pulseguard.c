@@ -93,7 +93,7 @@ static int pg_evaluate_locked_free(void)
 	unsigned int headroom = pulsecore_thermflow_headroom();
 	int pressure = pulsecore_memsched_pressure();
 	int therm_pen = (int)(((PC_FP_ONE - min(headroom, PC_FP_ONE)) * 50U) >> 10);
-	int pres_pen = (int)((clamp(pressure, 0, (int)PC_FP_ONE) * 45) >> 10);
+	int pres_pen = (int)((clamp(pressure, 0, (int)PC_FP_ONE) * 25) >> 10);
 	int oom_pen = pg_oom_penalty_now();
 	int score = clamp(100 - therm_pen - pres_pen - oom_pen, 0, 100);
 	int prev = atomic_read(&pg_state);

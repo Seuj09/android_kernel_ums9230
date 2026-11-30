@@ -46,7 +46,7 @@ struct ms_tier_cfg {
 
 #define MS_PENALTY_MAX		2560U	/* 2.5x */
 #define MS_DISCOUNT_MIN		512U	/* 0.5x */
-#define MS_PRESSURE_STEP	64
+#define MS_PRESSURE_STEP	32
 #define MS_DECAY_STEP		32
 
 static const struct ms_tier_cfg ms_tiers[PC_TIER_MAX] = {
@@ -127,7 +127,6 @@ void pulsecore_memsched_on_memstall(void)
 	if (!pc_running() || !atomic_read(&ms_enabled))
 		return;
 
-	atomic_long_set(&ms_last_decay_jiffies, (long)jiffies);
 	raw_cpu_inc(ms_stat_memstalls);
 
 	do {
@@ -136,6 +135,11 @@ void pulsecore_memsched_on_memstall(void)
 			break;
 		next = min(old + MS_PRESSURE_STEP, (int)PC_FP_ONE);
 	} while (atomic_cmpxchg(&ms_pressure_level, old, next) != old);
+
+	/* Only arm the decay anchor when transitioning out of zero pressure so
+	 * continuous minor ZRAM swap-ins never livelock decay at 1024. */
+	if (old == 0)
+		atomic_long_set(&ms_last_decay_jiffies, (long)jiffies);
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_on_memstall);
 

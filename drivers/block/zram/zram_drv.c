@@ -59,7 +59,7 @@ static size_t huge_class_size;
  * this many additional configured compressors before storing the page
  * uncompressed. 0 = off. Has no effect unless recomp_algorithm is set.
  */
-static unsigned int sysctl_zram_recomp_immediate = 1;
+static unsigned int sysctl_zram_recomp_immediate = 0;
 static int zram_recomp_immediate_max = 3;
 static int zram_recomp_immediate_min;
 static struct ctl_table zram_sysctl_table[] = {
@@ -1260,6 +1260,10 @@ static ssize_t use_dedup_store(struct device *dev,
 		up_write(&zram->init_lock);
 		pr_info("Can't change dedup usage for initialized device\n");
 		return -EBUSY;
+	}
+	if (val) {
+		pr_info("ZRAM: ignoring use_dedup=1 (keeps lockless ZRAM_SAME without decompress-on-write stalls)\n");
+		val = 0;
 	}
 	zram->use_dedup = val;
 	up_write(&zram->init_lock);

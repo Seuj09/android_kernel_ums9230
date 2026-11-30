@@ -52,6 +52,7 @@ static void io_apply_profile(const struct pc_profile_data *cfg)
 {
 	WRITE_ONCE(fg_ra_boost_pct, clamp(cfg->io_fg_ra_boost_pct, 100U, 250U));
 	WRITE_ONCE(bg_ra_cap_pct, clamp(cfg->io_bg_ra_cap_pct, 25U, 100U));
+	WRITE_ONCE(max_ra_pages, (cfg->io_fg_ra_boost_pct >= 200U) ? 256U : 128U);
 }
 
 /*
@@ -90,7 +91,9 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 
 	if (is_fg && !pulsecore_guard_is_degraded() &&
 	    (pulsecore_framepulse_boost_active() ||
-	     pulsecore_binderpulse_is_boosted(task))) {
+	     pulsecore_binderpulse_is_boosted(task) ||
+	     pulsecore_profile() == PC_PROFILE_GAMING ||
+	     pulsecore_profile() == PC_PROFILE_ULTRA)) {
 		unsigned int pct = READ_ONCE(fg_ra_boost_pct);
 		unsigned long ceil = READ_ONCE(max_ra_pages);
 

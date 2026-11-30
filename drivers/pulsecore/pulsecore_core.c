@@ -9,6 +9,8 @@
 
 #include <linux/module.h>
 #include <linux/kobject.h>
+#include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include "pulsecore_internal.h"
@@ -126,10 +128,10 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.tf_bypass_current_ua	= 2000000,
 		.tf_charge_cap		= false,
 		.tf_hw_bypass		= false,
-		.mp_swappiness_bias	= 20,
-		.mp_mglru_min_ttl_ms	= 2000,
-		.mp_touch_ttl_boost_ms	= 750,
-		.mp_fg_chain_depth	= 4,
+		.mp_swappiness_bias	= 0,
+		.mp_mglru_min_ttl_ms	= 1000,
+		.mp_touch_ttl_boost_ms	= 250,
+		.mp_fg_chain_depth	= 3,
 		.mp_fg_swap_cluster	= 3,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1280,
@@ -220,10 +222,10 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		.tf_bypass_current_ua	= 2000000,
 		.tf_charge_cap		= true,
 		.tf_hw_bypass		= true,
-		.mp_swappiness_bias	= 15,
-		.mp_mglru_min_ttl_ms	= 2000,
-		.mp_touch_ttl_boost_ms	= 750,
-		.mp_fg_chain_depth	= 4,
+		.mp_swappiness_bias	= -25,
+		.mp_mglru_min_ttl_ms	= 900,
+		.mp_touch_ttl_boost_ms	= 150,
+		.mp_fg_chain_depth	= 1,
 		.mp_fg_swap_cluster	= 3,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1408,
@@ -262,15 +264,15 @@ const struct pc_profile_data pc_profiles[PC_PROFILE_MAX] = {
 		},
 	},
 	[PC_PROFILE_ULTRA] = {
-		.tf_max_current_ua	= 2000000,
-		.tf_throttle_current_ua	= 1100000,
+		.tf_max_current_ua	= 1800000,
+		.tf_throttle_current_ua	= 900000,
 		.tf_bypass_current_ua	= 2000000,
-		.tf_charge_cap		= false,
-		.tf_hw_bypass		= false,
-		.mp_swappiness_bias	= 25,
-		.mp_mglru_min_ttl_ms	= 2500,
-		.mp_touch_ttl_boost_ms	= 500,
-		.mp_fg_chain_depth	= 4,
+		.tf_charge_cap		= true,
+		.tf_hw_bypass		= true,
+		.mp_swappiness_bias	= -35,
+		.mp_mglru_min_ttl_ms	= 800,
+		.mp_touch_ttl_boost_ms	= 0,
+		.mp_fg_chain_depth	= 1,
 		.mp_fg_swap_cluster	= 3,
 		.mp_zram_comp		= "lz4kd",
 		.ms_penalty_scale	= 1536,
@@ -632,6 +634,61 @@ static void __exit pulsecore_core_exit(void)
 		pc_root_kobj = NULL;
 	}
 }
+
+#ifdef CONFIG_OF
+/*
+ * Fix stock qogirl6.dtsi omission where sprd,qos = <&gpu_qos> is commented out
+ * while mali_kbase_config_qogirl6.c still asserts QOS_SEL=1 and programs 0.
+ * Attaching sprd,qos before vendor_dlkm loads mali_kbase.ko restores hardware
+ * AXI NIC400 priority (arqos=6, awqos=6) with zero vendor_boot/ko rebuild.
+ */
+static int __init pulsecore_gpu_qos_dt_fixup(void)
+{
+	struct device_node *gpu_np, *qos_np;
+	struct property *prop;
+	__be32 *val;
+
+	gpu_np = of_find_compatible_node(NULL, NULL, "sprd,mali-natt");
+	if (!gpu_np)
+		return 0;
+
+	if (of_find_property(gpu_np, "sprd,qos", NULL)) {
+		of_node_put(gpu_np);
+		return 0;
+	}
+
+	qos_np = of_find_node_by_path("/qos/qos@0");
+	if (!qos_np || !qos_np->phandle) {
+		of_node_put(qos_np);
+		of_node_put(gpu_np);
+		return 0;
+	}
+
+	prop = kzalloc(sizeof(*prop), GFP_KERNEL);
+	val = kmalloc(sizeof(*val), GFP_KERNEL);
+	if (prop && val) {
+		*val = cpu_to_be32(qos_np->phandle);
+		prop->name = "sprd,qos";
+		prop->length = sizeof(*val);
+		prop->value = val;
+		if (!of_add_property(gpu_np, prop)) {
+			pr_info("attached sprd,qos phandle 0x%x to Mali GPU (AXI QoS 0 -> 6)\n",
+				qos_np->phandle);
+		} else {
+			kfree(val);
+			kfree(prop);
+		}
+	} else {
+		kfree(val);
+		kfree(prop);
+	}
+
+	of_node_put(qos_np);
+	of_node_put(gpu_np);
+	return 0;
+}
+subsys_initcall(pulsecore_gpu_qos_dt_fixup);
+#endif
 
 late_initcall(pulsecore_core_init);
 module_exit(pulsecore_core_exit);

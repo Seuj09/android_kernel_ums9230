@@ -117,6 +117,7 @@ bool mp_task_in_fg_chain(const char *comm)
  */
 void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 {
+	const char *comm;
 	unsigned int pos;
 	u32 h;
 	int i;
@@ -126,8 +127,12 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 	if (!READ_ONCE(fg_chain_depth))
 		return;
 
+	/* Record thread-group leader comm (package name) so worker threads like
+	 * UnityMain/RenderThread never evict the real app from fg_chain. */
+	comm = task->group_leader ? task->group_leader->comm : task->comm;
+
 	/* Race-free fast-path hash filter (no unlocked string read of fg_chain). */
-	h = mp_comm_hash(task->comm);
+	h = mp_comm_hash(comm);
 	if ((u32)atomic_read(&fg_last_hash) == h)
 		return;
 
@@ -137,14 +142,14 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 	/* Deduplicate across the active chain. */
 	for (i = 0; i < MP_FG_CHAIN_MAX; i++) {
 		if (fg_chain[i][0] &&
-		    !strncmp(fg_chain[i], task->comm, MP_FG_COMM_LEN - 1)) {
+		    !strncmp(fg_chain[i], comm, MP_FG_COMM_LEN - 1)) {
 			atomic_set(&fg_last_hash, (int)h);
 			goto out_release;
 		}
 	}
 
 	pos = READ_ONCE(fg_chain_pos);
-	strlcpy(fg_chain[pos], task->comm, MP_FG_COMM_LEN);
+	strlcpy(fg_chain[pos], comm, MP_FG_COMM_LEN);
 	smp_wmb();
 	WRITE_ONCE(fg_chain_pos, (pos + 1) % MP_FG_CHAIN_MAX);
 	atomic_set(&fg_last_hash, (int)h);
@@ -216,9 +221,6 @@ bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
 
 	if (prot)
 		raw_cpu_inc(mp_oom_protections);
-
-	/* Notify PulseGuard that an OOM evaluation occurred so health adapts. */
-	pulsecore_guard_note_oom();
 
 	return prot;
 }

@@ -243,6 +243,17 @@ unsigned int pulsecore_thermflow_headroom(void)
 	cutoff_mc = READ_ONCE(temp_cutoff_mc);
 
 	/*
+	 * Decouple gaming CPU/GPU headroom (+4.0 C) from Li-ion charge-current
+	 * ramp (35 C -> 41 C) so 38 C ambient gaming doesn't halve boosts.
+	 */
+	if (pulsecore_profile() == PC_PROFILE_GAMING ||
+	    pulsecore_profile() == PC_PROFILE_ULTRA) {
+		start_mc += 4000;
+		throttle_mc += 4000;
+		cutoff_mc += 4000;
+	}
+
+	/*
 	 * ThermalPredict: if battery is heating sharply (>= +1.5 C / 10s)
 	 * while already above start_mc + 1 C, add a smooth +1.5 C predictive
 	 * lead so boosts taper gently before hitting vendor thermald's cliff.

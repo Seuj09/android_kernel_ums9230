@@ -194,13 +194,28 @@ bool pulsecore_is_render_thread(struct task_struct *p)
 		return !strncmp(c, "hwuiTask", 8);
 	case 'U':
 		return !strncmp(c, "UnityMain", 9) ||
-		       !strncmp(c, "UnityGfx", 8);
+		       !strncmp(c, "UnityGfx", 8) ||
+		       !strncmp(c, "UnityPreload", 12);
 	case 'G':
-		return !strncmp(c, "GameThread", 10);
+		return !strncmp(c, "GameThread", 10) ||
+		       !strncmp(c, "GLThread", 8);
+	case 'J':
+		return !strncmp(c, "Job.Worker", 10);
+	case 'T':
+		return !strncmp(c, "TaskGraphNP", 11);
+	case 'F':
+		return !strncmp(c, "FAsyncLoading", 13);
 	case 'A':
-		return !strncmp(c, "AudioOut_", 9);
+		return !strncmp(c, "AudioOut_", 9) ||
+		       !strncmp(c, "AAudio", 6) ||
+		       !strncmp(c, "AudioTrack", 10);
 	case 'I':
-		return !strncmp(c, "InputDispatch", 13);
+		return !strncmp(c, "InputDispatch", 13) ||
+		       !strncmp(c, "InputReader", 11);
+	case 'v':
+		return !strncmp(c, "vkQueue", 7);
+	case 'V':
+		return !strncmp(c, "Vulkan", 6);
 	case 'm':
 		return !strncmp(c, "mali-cmar", 9);
 	default:
