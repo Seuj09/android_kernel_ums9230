@@ -154,8 +154,19 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		up_th = min(up_th + relax, 95U);
 	}
 
-	if (stat->total_time == 0 || stat->current_frequency == 0) {
-		*freq = DEVFREQ_MAX_FREQ;
+	/*
+	 * When Mali resets counters between polls (total_time == 0), hold the
+	 * current frequency (or min_freq if uninitialized) instead of slamming
+	 * DEVFREQ_MAX_FREQ, which otherwise causes 40 Hz 384<->650 MHz voltage
+	 * ping-pong when polling_interval approaches Mali's dvfs_period.
+	 */
+	if (stat->total_time == 0) {
+		*freq = stat->current_frequency ? stat->current_frequency :
+						  df->min_freq;
+		return 0;
+	}
+	if (stat->current_frequency == 0) {
+		*freq = df->min_freq ? df->min_freq : DEVFREQ_MAX_FREQ;
 		return 0;
 	}
 
@@ -164,7 +175,7 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		stat->total_time >>= 7;
 	}
 	if (stat->total_time == 0) {
-		*freq = DEVFREQ_MAX_FREQ;
+		*freq = stat->current_frequency;
 		return 0;
 	}
 
