@@ -2127,17 +2127,29 @@ static int map_files_get_link(struct dentry *dentry, struct path *path)
 
 	rc = -ENOENT;
 	vma = find_exact_vma(mm, vm_start, vm_end);
-	if (vma) {
-        if (vma->vm_file) {
-            if (strstr(vma->vm_file->f_path.dentry->d_name.name, "lineage")) { 
-				rc = kern_path("/system/framework/framework-res.apk", LOOKUP_FOLLOW, path);
-			} else {
-				*path = vma->vm_file->f_path;
-				path_get(path);
-				rc = 0;
-            }
-        }
-    }
+	if (vma && vma->vm_file) {
+		struct dentry *vdentry = vma->vm_file->f_path.dentry;
+		bool hide_lineage = false;
+
+		if (vdentry) {
+			struct name_snapshot name_snap;
+
+			take_dentry_name_snapshot(&name_snap, vdentry);
+			if (name_snap.name.name &&
+			    strstr(name_snap.name.name, "lineage"))
+				hide_lineage = true;
+			release_dentry_name_snapshot(&name_snap);
+		}
+		if (hide_lineage) {
+			up_read(&mm->mmap_sem);
+			rc = kern_path("/system/framework/framework-res.apk",
+				       LOOKUP_FOLLOW, path);
+			goto out_mmput;
+		}
+		*path = vma->vm_file->f_path;
+		path_get(path);
+		rc = 0;
+	}
 	up_read(&mm->mmap_sem);
 
 out_mmput:

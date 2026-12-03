@@ -26,7 +26,7 @@ static DEFINE_MUTEX(fsync_mutex);
 // Declarations
 
 bool suspend_active __read_mostly = true;
-bool dyn_fsync_active __read_mostly = DYN_FSYNC_ACTIVE_DEFAULT;
+bool dyn_fsync_active __read_mostly = false;
 
 struct notifier_block fb_notif;
 
@@ -95,9 +95,14 @@ static void dyn_fsync_force_flush(void)
 static int dyn_fsync_panic_event(struct notifier_block *this,
 		unsigned long event, void *ptr)
 {
+	/*
+	 * panic_notifier_list runs in atomic panic context with other CPUs
+	 * stopped; calling sleeping sync_filesystems() here deadlocks inside
+	 * __schedule() until the hardware AP watchdog fires 40s later.
+	 */
 	suspend_active = false;
-	dyn_fsync_force_flush();
-	pr_warn("dynamic fsync: panic - force flush!\n");
+	dyn_fsync_active = false;
+	pr_warn("dynamic fsync: panic - disabled without sleeping flush\n");
 
 	return NOTIFY_DONE;
 }

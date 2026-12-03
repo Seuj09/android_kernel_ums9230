@@ -70,7 +70,7 @@ void susfs_set_i_state_on_external_dir(void __user **user_info) {
 	}
 
 	resolved_pathname = d_path(&path, tmp_buf, PAGE_SIZE);
-	if (!resolved_pathname) {
+	if (IS_ERR_OR_NULL(resolved_pathname)) {
 		info.err = -EINVAL;
 		goto out_path_put_path;
 	}
@@ -152,7 +152,7 @@ void susfs_add_sus_path(void __user **user_info) {
 	}
 
 	resolved_pathname = d_path(&path, tmp_buf, PAGE_SIZE);
-	if (!resolved_pathname) {
+	if (IS_ERR_OR_NULL(resolved_pathname)) {
 		info.err = -ENOMEM;
 		goto out_kfree_tmp_buf;
 	}
@@ -285,11 +285,11 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 	}
 
 	resolved_pathname = d_path(&path, tmp_buf, PAGE_SIZE);
-	SUSFS_LOGI("resolved_pathname: %s\n", resolved_pathname);
-	if (!resolved_pathname) {
+	if (IS_ERR_OR_NULL(resolved_pathname)) {
 		info.err = -ENOMEM;
 		goto out_kfree_tmp_buf;
 	}
+	SUSFS_LOGI("resolved_pathname: %s\n", resolved_pathname);
 
 	if (susfs_starts_with(resolved_pathname, "/storage/")) {
 		info.err = -EINVAL;
@@ -927,8 +927,8 @@ void susfs_auto_add_try_umount_for_bind_mount(struct path *path) {
 	}
 
 	dpath = d_path(path, pathname, PAGE_SIZE);
-	if (!dpath) {
-		SUSFS_LOGE("dpath is NULL\n");
+	if (IS_ERR_OR_NULL(dpath)) {
+		SUSFS_LOGE("dpath is invalid\n");
 		goto out_free_pathname;
 	}
 
