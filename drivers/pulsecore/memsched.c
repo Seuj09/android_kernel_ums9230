@@ -24,6 +24,7 @@
 #include <linux/percpu.h>
 #include <linux/sched/signal.h>
 #ifdef CONFIG_PSI
+#include <linux/cgroup.h>
 #include <linux/psi.h>
 #include <linux/sched/loadavg.h>
 #endif
