@@ -175,8 +175,6 @@ unsigned long highatomic_nr_pages(void)
 	return atomic_long_read(&nr_high_atomic_pages);
 }
 
-static bool __initdata init_on_alloc_explicit;
-
 static int __init early_init_on_alloc(char *buf)
 {
 	int ret;
@@ -185,8 +183,6 @@ static int __init early_init_on_alloc(char *buf)
 	if (!buf)
 		return -EINVAL;
 	ret = kstrtobool(buf, &bool_result);
-	if (!ret)
-		init_on_alloc_explicit = true;
 	if (bool_result && page_poisoning_enabled())
 		pr_info("mem auto-init: CONFIG_PAGE_POISONING is on, will take precedence over init_on_alloc\n");
 	if (bool_result)
@@ -196,16 +192,6 @@ static int __init early_init_on_alloc(char *buf)
 	return ret;
 }
 early_param("init_on_alloc", early_init_on_alloc);
-
-#ifdef CONFIG_INIT_ON_ALLOC_DEFAULT_ON
-static int __init gamecore_disable_init_on_alloc_default(void)
-{
-	if (!init_on_alloc_explicit)
-		static_branch_disable(&init_on_alloc);
-	return 0;
-}
-core_initcall(gamecore_disable_init_on_alloc_default);
-#endif
 
 static int __init early_init_on_free(char *buf)
 {

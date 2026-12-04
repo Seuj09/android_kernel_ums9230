@@ -827,10 +827,12 @@ int wcn_get_reset_reg_setting(void)
 		WCN_INFO("[-]%s request firmware fail\n", __func__);
 		return -1;
 	}
-	if (strstr((char *)firmware->data, "RST_REG = 1K8")) {
+	if (strnstr((const char *)firmware->data, "RST_REG = 1K8",
+		    firmware->size)) {
 		WCN_INFO("[-]%s : RST_REG = 1K8\n", __func__);
 		err = 1;
-	} else if (strstr((char *)firmware->data, "RST_REG = 4K7")) {
+	} else if (strnstr((const char *)firmware->data, "RST_REG = 4K7",
+			   firmware->size)) {
 		WCN_INFO("[-]%s : RST_REG = 4K7\n", __func__);
 		err = 2;
 	} else {

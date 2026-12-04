@@ -316,7 +316,7 @@ int fw_grow_paged_buf(struct fw_priv *fw_priv, int pages_needed)
 
 	while (fw_priv->nr_pages < pages_needed) {
 		fw_priv->pages[fw_priv->nr_pages] =
-			alloc_page(GFP_KERNEL | __GFP_HIGHMEM);
+			alloc_page(GFP_KERNEL | __GFP_HIGHMEM | __GFP_ZERO);
 
 		if (!fw_priv->pages[fw_priv->nr_pages])
 			return -ENOMEM;

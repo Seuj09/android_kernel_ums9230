@@ -931,13 +931,19 @@ int kernel_read_file(struct file *file, void **buf, loff_t *size,
 		ret = -EINVAL;
 		goto out;
 	}
-	if (i_size > SIZE_MAX || (max_size > 0 && i_size > max_size)) {
+	if (i_size >= SIZE_MAX || (max_size > 0 && i_size > max_size)) {
 		ret = -EFBIG;
 		goto out;
 	}
 
+	/*
+	 * Zero-fill and append a trailing NUL byte (+1) so prebuilt vendor
+	 * firmware callers (e.g. Unisoc wcn_bsp.ko strstr() on text .ini
+	 * firmware files) can never read past the end into an unmapped
+	 * vmalloc guard page even when init_on_alloc=0 or i_size is page-aligned.
+	 */
 	if (id != READING_FIRMWARE_PREALLOC_BUFFER)
-		*buf = vmalloc(i_size);
+		*buf = vzalloc(i_size + 1);
 	if (!*buf) {
 		ret = -ENOMEM;
 		goto out;
