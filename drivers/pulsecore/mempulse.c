@@ -28,8 +28,8 @@
 
 static atomic_t mp_enabled		= ATOMIC_INIT(1);
 static int swappiness_bias;
-static unsigned int mglru_min_ttl_ms	= 1500;
-static unsigned int touch_ttl_boost_ms	= 500;
+static unsigned int mglru_min_ttl_ms;
+static unsigned int touch_ttl_boost_ms;
 static unsigned int fg_chain_depth	= 3;
 static unsigned int compact_gate	= 1;
 static unsigned int swapflow_enabled	= 1;

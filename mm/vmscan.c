@@ -4370,8 +4370,13 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 	return true;
 }
 
-/* to protect the working set of the last N jiffies */
-static unsigned long lru_gen_min_ttl __read_mostly = 5 * HZ; /* 5000ms */
+/*
+ * Protect working set of the last N jiffies. Default 0 (disabled, matching
+ * upstream Linux 6.1+ / Android GKI) so kswapd lets userspace lmkd handle
+ * memory pressure by oom_score_adj instead of firing kernel OOM SIGKILLs at
+ * heavy foreground apps (e.g. 1.1 GB video streams) during rapid churn.
+ */
+static unsigned long lru_gen_min_ttl __read_mostly;
 static int lru_gen_min_ttl_unsatisfied;
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
@@ -4425,7 +4430,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	 * No CONFIG_ANDROID_SIMPLE_LMK on this tree — always use the classic
 	 * out_of_memory() path under oom_lock.
 	 */
-	if (!success) {
+	if (!success && min_ttl && !sc->order) {
 		pr_err("mglru: min_ttl unsatisfied, calling OOM killer\n");
 		lru_gen_min_ttl_unsatisfied++;
 		if (mutex_trylock(&oom_lock)) {
@@ -4458,12 +4463,20 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	unsigned long bitmap[BITS_TO_LONGS(MIN_LRU_BATCH)] = {};
 	struct mem_cgroup *memcg = page_memcg(pvmw->page);
 	struct pglist_data *pgdat = page_pgdat(pvmw->page);
-	struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	DEFINE_MAX_SEQ(lruvec);
-	int old_gen, new_gen = lru_gen_from_seq(max_seq);
+	struct lruvec *lruvec;
+	unsigned long max_seq;
+	int old_gen, new_gen;
 
 	lockdep_assert_held(pvmw->ptl);
 	VM_BUG_ON_PAGE(PageLRU(pvmw->page), pvmw->page);
+
+	/*
+	 * In Linux 5.4, swapcache readahead and uncharged pages can have
+	 * page->mem_cgroup == NULL while CONFIG_MEMCG is enabled. Passing
+	 * NULL to mem_cgroup_lruvec() dereferences NULL->nodeinfo[nid] (+0xb40).
+	 */
+	if (!mem_cgroup_disabled() && unlikely(!memcg))
+		return;
 
 	if (spin_is_contended(pvmw->ptl))
 		return;
@@ -4475,6 +4488,10 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	 */
 	if (pvmw->vma->vm_flags & VM_SPECIAL)
 		return;
+
+	lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	max_seq = READ_ONCE(lruvec->lrugen.max_seq);
+	new_gen = lru_gen_from_seq(max_seq);
 
 	start = max(pvmw->address & PMD_MASK, pvmw->vma->vm_start);
 	end = pmd_addr_end(pvmw->address, pvmw->vma->vm_end);
