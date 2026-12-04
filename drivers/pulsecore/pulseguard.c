@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseGuard (v0.6.0): self-healing stability supervisor & panic blackbox.
+ * PulseGuard (v1.2.0): self-healing stability supervisor & panic blackbox.
  *
  * Computes a lock-free stability health score (0..100) lazily from ThermFlow
- * thermal headroom, MemSched PSI memory pressure, and recent OOM events:
+ * DualTherm headroom, MemSched TruePSI memory pressure, and recent OOM events:
  *   NORMAL   (>= 70): 100% boost scale (1024)
- *   GUARDED  (35..69): 50% boost scale (512)
- *   DEGRADED (< 35):    0% boost scale (0) — sheds all performance boosts and
- *                       maximizes kswapd reclaim discount until stress clears.
+ *   GUARDED  (35..69, exit >= 74): 50% boost scale (512)
+ *   DEGRADED (< 35, exit >= 45):    0% boost scale (0) — sheds all boosts and
+ *                                   maximizes kswapd reclaim discount.
  *
  * Also registers a zero-allocation panic_notifier_list flight recorder so any
  * kernel panic dumps a 1-line PulseCore telemetry summary into dmesg/ramoops.
@@ -111,7 +111,12 @@ static int pg_evaluate_locked_free(void)
 	} else if (score < grd_th) {
 		next = PG_STATE_GUARDED;
 	} else if (prev == PG_STATE_GUARDED) {
-		if (score >= grd_th + 8)
+		/*
+		 * Exit hysteresis of +4 (score >= 74) guarantees recovery from
+		 * GUARDED whenever thermal headroom & OOM are clean, even if
+		 * memory pressure momentarily hits its 25-point cap (100-25=75).
+		 */
+		if (score >= grd_th + 4)
 			next = PG_STATE_NORMAL;
 	} else {
 		next = PG_STATE_NORMAL;
@@ -192,12 +197,13 @@ int pg_telemetry_snprint(char *buf, size_t size)
 		st = PG_STATE_NORMAL;
 
 	return scnprintf(buf, size,
-			 "pg_enabled=%d\npg_state=%s\npg_health=%d\npg_trips=%d\npg_oom_total=%d\n",
+			 "pg_enabled=%d\npg_state=%s\npg_health=%d\npg_trips=%d\npg_oom_total=%d\npg_oom_recent=%d\n",
 			 atomic_read(&pg_enabled),
 			 pg_state_names[st],
 			 atomic_read(&pg_last_score),
 			 atomic_read(&pg_guard_trips),
-			 atomic_read(&pg_oom_total));
+			 atomic_read(&pg_oom_total),
+			 atomic_read(&pg_oom_recent));
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)

@@ -1,16 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MemSched (v0.7.0): RAM-tier & PSI memory-pressure coupled CFS scheduler aid
- * + EEVDF-inspired latency-nice wakeup preemption & lag-bounded sleeper placement
- * + soft big.LITTLE background little-core containment for CASS.
+ * MemSched (v1.2.0): TruePSI memory/IO pressure engine + LAVD-Lite (scx_lavd +
+ * BORE) latency-criticality + EEVDF wakeup/sleeper engine + soft big.LITTLE
+ * background containment + non-starving CacheAnchor.
  *
  * - Coexists cleanly with BORE and uclamp (zero struct sched_entity edits).
- * - Discounts kswapd / PF_MEMALLOC (boosted to max 0.5x if PulseGuard degrades).
- * - Treats BinderPulse-boosted IPC workers as transient foreground tasks.
- * - Recreates Linux 6.6+ EEVDF tight-deadline preemption for foreground/IPC
- *   tasks and long-slice / lag-bounded placement for background tasks.
- * - Softly steers noisy background user tasks toward little cores in CASS when
- *   interactive boost or memory pressure is active (keeping big cores clean).
+ * - TruePSI: combines real kernel PSI 10s EWMA (psi_system.avg[PSI_MEM_SOME/FULL])
+ *   with sustained tick-spanning memstall spikes (psi_memstall_tick), ending
+ *   false 1024/1024 livelocks from 5-us ZRAM page faults.
+ * - LAVD-Lite: combines RenderSprint/BinderPulse VIP status with BORE burst
+ *   behavior so genuinely interactive short-burst threads preempt quickly while
+ *   long foreground CPU hogs (JIT/GC/shader compile) don't starve frame loops.
+ * - Non-starving CacheAnchor: protects warm VIP threads from busy little cores
+ *   while allowing idle cores to rescue any thread waiting >= 500 us.
  */
 #define pr_fmt(fmt) "memsched: " fmt
 
@@ -21,6 +23,10 @@
 #include <linux/jiffies.h>
 #include <linux/percpu.h>
 #include <linux/sched/signal.h>
+#ifdef CONFIG_PSI
+#include <linux/psi.h>
+#include <linux/sched/loadavg.h>
+#endif
 #include "pulsecore_internal.h"
 
 enum pc_ram_tier {
@@ -46,8 +52,10 @@ struct ms_tier_cfg {
 
 #define MS_PENALTY_MAX		2560U	/* 2.5x */
 #define MS_DISCOUNT_MIN		512U	/* 0.5x */
-#define MS_PRESSURE_STEP	32
+#define MS_SPIKE_CAP		512	/* transient spike cap (real PSI fills rest) */
+#define MS_SPIKE_STEP		24	/* per real tick-spanning stall (>= 3.3ms) */
 #define MS_DECAY_STEP		32
+#define MS_ANCHOR_IDLE_MAX_NS	500000ULL /* allow idle rescue once waiting >= 0.5ms */
 
 static const struct ms_tier_cfg ms_tiers[PC_TIER_MAX] = {
 	[PC_TIER_2GB] = { 2500, 320, 320, 320, 1200, true  },
@@ -58,7 +66,7 @@ static const struct ms_tier_cfg ms_tiers[PC_TIER_MAX] = {
 
 static atomic_t ms_enabled		= ATOMIC_INIT(1);
 static atomic_t ms_tier			= ATOMIC_INIT(PC_TIER_4GB);
-static atomic_t ms_pressure_level	= ATOMIC_INIT(0); /* 0..1024 */
+static atomic_t ms_spike_level		= ATOMIC_INIT(0); /* 0..MS_SPIKE_CAP */
 static atomic_long_t ms_last_decay_jiffies = ATOMIC_LONG_INIT(0);
 
 static unsigned int burst_threshold_us	= 3500;
@@ -120,7 +128,24 @@ static int ms_detect_tier(void)
 	return PC_TIER_8GB;
 }
 
+/*
+ * Legacy entry hook kept for API compatibility (counts entries without
+ * inflating pressure on 5-us ZRAM faults). Real spike tracking runs via
+ * pulsecore_memsched_on_memstall_tick() in psi_memstall_tick().
+ */
 void pulsecore_memsched_on_memstall(void)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled))
+		return;
+	raw_cpu_inc(ms_stat_memstalls);
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_on_memstall);
+
+/*
+ * TruePSI spike hook: called from kernel/sched/psi.c:psi_memstall_tick() ONLY
+ * when a task remains stalled in memory across a full scheduler tick (~3.3ms).
+ */
+void pulsecore_memsched_on_memstall_tick(void)
 {
 	int old, next;
 
@@ -130,22 +155,20 @@ void pulsecore_memsched_on_memstall(void)
 	raw_cpu_inc(ms_stat_memstalls);
 
 	do {
-		old = atomic_read(&ms_pressure_level);
-		if (old >= (int)PC_FP_ONE)
+		old = atomic_read(&ms_spike_level);
+		if (old >= MS_SPIKE_CAP)
 			break;
-		next = min(old + MS_PRESSURE_STEP, (int)PC_FP_ONE);
-	} while (atomic_cmpxchg(&ms_pressure_level, old, next) != old);
+		next = min(old + MS_SPIKE_STEP, MS_SPIKE_CAP);
+	} while (atomic_cmpxchg(&ms_spike_level, old, next) != old);
 
-	/* Only arm the decay anchor when transitioning out of zero pressure so
-	 * continuous minor ZRAM swap-ins never livelock decay at 1024. */
 	if (old == 0)
 		atomic_long_set(&ms_last_decay_jiffies, (long)jiffies);
 }
-EXPORT_SYMBOL_GPL(pulsecore_memsched_on_memstall);
+EXPORT_SYMBOL_GPL(pulsecore_memsched_on_memstall_tick);
 
-static int ms_pressure_now(void)
+static int ms_spike_now(void)
 {
-	int level = atomic_read(&ms_pressure_level);
+	int level = atomic_read(&ms_spike_level);
 	unsigned long now, last, step_jiffies, elapsed;
 	unsigned int steps;
 
@@ -154,7 +177,7 @@ static int ms_pressure_now(void)
 
 	now = jiffies;
 	last = (unsigned long)atomic_long_read(&ms_last_decay_jiffies);
-	step_jiffies = msecs_to_jiffies(READ_ONCE(pressure_decay_ms) >> 5);
+	step_jiffies = msecs_to_jiffies(READ_ONCE(pressure_decay_ms) >> 4);
 	if (!step_jiffies)
 		step_jiffies = 1;
 
@@ -162,23 +185,67 @@ static int ms_pressure_now(void)
 		return level;
 
 	elapsed = now - last;
-	steps = (unsigned int)min_t(unsigned long, elapsed / step_jiffies, 32UL);
+	steps = (unsigned int)min_t(unsigned long, elapsed / step_jiffies, 16UL);
 	if (!steps)
 		return level;
 
 	if (atomic_long_cmpxchg(&ms_last_decay_jiffies, (long)last,
-				(long)(last + steps * step_jiffies)) == (long)last) {
+				(long)(steps >= 16U ? now :
+				       (last + steps * step_jiffies))) == (long)last) {
 		int drop = (int)(steps * MS_DECAY_STEP);
 		int old, next;
 
 		do {
-			old = atomic_read(&ms_pressure_level);
+			old = atomic_read(&ms_spike_level);
 			next = (old > drop) ? (old - drop) : 0;
-		} while (atomic_cmpxchg(&ms_pressure_level, old, next) != old);
+		} while (atomic_cmpxchg(&ms_spike_level, old, next) != old);
 		return next;
 	}
 
-	return atomic_read(&ms_pressure_level);
+	return atomic_read(&ms_spike_level);
+}
+
+#ifdef CONFIG_PSI
+static inline int ms_psi_pair_score(enum psi_states some_st,
+				    enum psi_states full_st)
+{
+	unsigned long avg_some, avg_full;
+	unsigned int some_t, full_t, s_pen, f_pen;
+
+	if (static_branch_unlikely(&psi_disabled))
+		return 0;
+
+	avg_some = READ_ONCE(psi_system.avg[some_st][0]);
+	avg_full = READ_ONCE(psi_system.avg[full_st][0]);
+
+	/* Convert FIXED_1 (2048) percent to tenths of a percent (0..1000). */
+	some_t = (unsigned int)min_t(unsigned long,
+				     (avg_some * 10UL) >> FSHIFT, 1000UL);
+	full_t = (unsigned int)min_t(unsigned long,
+				     (avg_full * 10UL) >> FSHIFT, 1000UL);
+
+	/* some: 0..40% -> 0..512; full: 0..20% -> 0..512. */
+	s_pen = min_t(unsigned int, (some_t * 512U) / 400U, 512U);
+	f_pen = min_t(unsigned int, (full_t * 512U) / 200U, 512U);
+	return (int)min_t(unsigned int, s_pen + f_pen, PC_FP_ONE);
+}
+#else
+static inline int ms_psi_pair_score(int some_st, int full_st)
+{
+	return 0;
+}
+#endif
+
+static int ms_pressure_now(void)
+{
+	int psi_mem = 0;
+	int spike = ms_spike_now();
+
+#ifdef CONFIG_PSI
+	psi_mem = ms_psi_pair_score(PSI_MEM_SOME, PSI_MEM_FULL);
+#endif
+	return min_t(int, max(psi_mem, spike) + (min(psi_mem, spike) >> 1),
+		     (int)PC_FP_ONE);
 }
 
 int pulsecore_memsched_pressure(void)
@@ -189,9 +256,22 @@ int pulsecore_memsched_pressure(void)
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_pressure);
 
+int pulsecore_memsched_io_pressure(void)
+{
+	if (!pc_running() || !atomic_read(&ms_enabled))
+		return 0;
+#ifdef CONFIG_PSI
+	return ms_psi_pair_score(PSI_IO_SOME, PSI_IO_FULL);
+#else
+	return 0;
+#endif
+}
+EXPORT_SYMBOL_GPL(pulsecore_memsched_io_pressure);
+
 static inline bool ms_user_task_is_fg(struct task_struct *t)
 {
-	if (pulsecore_binderpulse_is_boosted(t))
+	if (pulsecore_binderpulse_is_boosted(t) ||
+	    pulsecore_is_render_thread(t))
 		return true;
 	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
 		return false;
@@ -209,7 +289,7 @@ static inline bool ms_user_task_is_fg(struct task_struct *t)
 /*
  * Soft big.LITTLE containment hint for CASS (kernel/sched/cass.c).
  * Steers background user tasks toward little cores while interactive boost
- * or memory pressure is active so 2x A75 big cores stay clean for foreground.
+ * or real memory pressure is active so 2x A75 big cores stay clean for VIPs.
  */
 bool pulsecore_memsched_task_prefer_little(struct task_struct *p)
 {
@@ -258,7 +338,11 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 	if (t->flags & PF_KTHREAD)
 		return vdelta;
 
-	/* 3. Foreground + BinderPulse-boosted tasks run unpenalized. */
+	/* 3. Stamp FrameIdle for active VIPs so cpuidle skips 8 ms power-down. */
+	if (pulsecore_is_render_thread(t) || pulsecore_binderpulse_is_vip(t))
+		pulsecore_framepulse_note_vip_cpu(raw_smp_processor_id());
+
+	/* 4. Foreground + BinderPulse-boosted tasks run unpenalized. */
 	if (ms_user_task_is_fg(t)) {
 		if (likely(t->signal) &&
 		    READ_ONCE(t->signal->oom_score_adj) == 0)
@@ -266,7 +350,7 @@ u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 		return vdelta;
 	}
 
-	/* 4. Background user task: burst + PSI pressure dampening. */
+	/* 5. Background user task: burst + TruePSI pressure dampening. */
 	if (burst_ns >= (u64)READ_ONCE(burst_threshold_us) * 1000ULL)
 		add_pen += READ_ONCE(bg_burst_penalty);
 
@@ -312,14 +396,33 @@ bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_allow_preempt);
 
+/*
+ * LAVD-Lite latency-criticality classifier (inspired by scx_lavd + BORE):
+ * - Always critical: RenderSprint VIPs and sync BinderPulse workers.
+ * - Foreground threads: dynamically classified using BORE burst behavior so
+ *   short-burst interactive UI/input/audio loops preempt immediately, while
+ *   long CPU-bound foreground workers (>= 8 ms continuous burst, e.g. ART JIT,
+ *   HeapTaskDaemon, shader compile) don't preempt active render threads.
+ */
 static inline bool ms_task_is_latency_crit(struct task_struct *t)
 {
-	if (pulsecore_binderpulse_is_boosted(t) ||
-	    pulsecore_is_render_thread(t))
+	if (pulsecore_is_render_thread(t) ||
+	    pulsecore_binderpulse_is_boosted(t))
 		return true;
 	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
 		return false;
+	if (task_nice(t) >= 5)
+		return false;
 	if (likely(t->signal) && READ_ONCE(t->signal->oom_score_adj) <= 0) {
+#ifdef CONFIG_SCHED_BORE
+		u64 btime = READ_ONCE(t->se.burst_time);
+
+		if (btime >= 8000000ULL)
+			return false;
+		if (btime < 2000000ULL &&
+		    READ_ONCE(t->se.prev_burst_penalty) <= 16U)
+			return true;
+#endif
 		if (pulsecore_framepulse_boost_active() ||
 		    pulsecore_framepulse_launch_active() ||
 		    task_nice(t) < 0)
@@ -329,13 +432,18 @@ static inline bool ms_task_is_latency_crit(struct task_struct *t)
 }
 
 /*
- * CacheAnchor (v1.0.0): prevents CFS load_balance() from demoting a cache-warm
- * foreground, RenderSprint, or BinderPulse task from a Cortex-A75 big core down
- * onto an A55 little core (called from can_migrate_task() when src_cap > dst_cap
- * and src_rq->nr_running <= 2). Preserves L1/L2 cache locality without risking
- * big-core starvation.
+ * Non-starving CacheAnchor (v1.2.0):
+ * Called from can_migrate_task() ONLY for non-running (wait-queued) tasks when
+ * src_cap > dst_cap, src_rq->nr_running <= 2, and nr_balance_failed == 0.
+ * - Protects strictly RenderSprint VIP and BinderPulse VIP threads (never
+ *   random background-in-app helpers).
+ * - Against a BUSY little core (!dst_idle): anchors VIP to preserve A75 L2.
+ * - Against an IDLE little core (dst_idle): only anchors for < 500 us of
+ *   runqueue overlap; once delta_ns >= 500 us, allows immediate idle rescue
+ *   so 2 VIP threads never starve each other on the 2-core A75 cluster.
  */
-bool pulsecore_memsched_anchor_big(struct task_struct *p)
+bool pulsecore_memsched_anchor_big(struct task_struct *p, bool dst_idle,
+				   u64 delta_ns)
 {
 	if (!pc_running() || !atomic_read(&ms_enabled) ||
 	    !READ_ONCE(cache_anchor) || !p)
@@ -345,32 +453,21 @@ bool pulsecore_memsched_anchor_big(struct task_struct *p)
 	if (pulsecore_guard_is_degraded())
 		return false;
 
-	if (pulsecore_binderpulse_is_boosted(p) ||
-	    pulsecore_is_render_thread(p)) {
-		raw_cpu_inc(ms_stat_anchored);
-		return true;
-	}
+	if (!pulsecore_is_render_thread(p) &&
+	    !pulsecore_binderpulse_is_vip(p))
+		return false;
 
-	if (likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0 &&
-	    task_nice(p) < 5 &&
-	    (pulsecore_framepulse_boost_active() ||
-	     pulsecore_profile() == PC_PROFILE_SMOOTH ||
-	     pulsecore_profile() == PC_PROFILE_GAMING ||
-	     pulsecore_profile() == PC_PROFILE_ULTRA)) {
-		raw_cpu_inc(ms_stat_anchored);
-		return true;
-	}
-	return false;
+	if (dst_idle && delta_ns >= MS_ANCHOR_IDLE_MAX_NS)
+		return false;
+
+	raw_cpu_inc(ms_stat_anchored);
+	return true;
 }
 EXPORT_SYMBOL_GPL(pulsecore_memsched_anchor_big);
 
 /*
  * EEVDF-inspired wakeup granularity scaling (Linux 6.6 EEVDF + 6.2 latency_nice
- * recreation, zero struct sched_entity edits):
- * - Latency-critical foreground / BinderPulse / LaunchPulse tasks get 1/4x
- *   wakeup_gran so they preempt non-critical tasks with sub-ms responsiveness.
- * - Background tasks waking against foreground tasks get 2x wakeup_gran so
- *   batch jobs don't cause pointless UI context switches.
+ * recreation, zero struct sched_entity edits).
  */
 s64 pulsecore_memsched_scale_wakeup_gran(struct task_struct *curr,
 					 struct task_struct *wakee, s64 gran)
@@ -401,11 +498,7 @@ s64 pulsecore_memsched_scale_wakeup_gran(struct task_struct *curr,
 EXPORT_SYMBOL_GPL(pulsecore_memsched_scale_wakeup_gran);
 
 /*
- * EEVDF-inspired lag-bounded sleeper placement (place_entity):
- * - Latency-critical tasks waking from sleep receive full sched_latency lag
- *   credit (up to max_thresh) to prevent wakeup starvation.
- * - Background tasks waking under touch/launch or memory pressure receive half
- *   sleeper credit so background wake storms don't jump ahead of UI threads.
+ * EEVDF-inspired lag-bounded sleeper placement (place_entity).
  */
 unsigned long pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
 						    unsigned long thresh,
@@ -448,10 +541,12 @@ int ms_telemetry_snprint(char *buf, size_t size)
 	}
 
 	return scnprintf(buf, size,
-			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\nms_anchored=%lu\n",
+			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_io_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\nms_anchored=%lu\n",
 			 atomic_read(&ms_enabled),
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
-			 ms_pressure_now(), little, eevdf_f, eevdf_d, anch);
+			 ms_pressure_now(),
+			 pulsecore_memsched_io_pressure(),
+			 little, eevdf_f, eevdf_d, anch);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
@@ -537,9 +632,11 @@ static ssize_t stats_show(struct kobject *k, struct kobj_attribute *a,
 	}
 
 	return scnprintf(buf, PAGE_SIZE,
-			 "tier=%s pressure=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu eevdf_fast=%lu eevdf_defer=%lu anchored=%lu memstalls=%lu\n",
+			 "tier=%s pressure=%d io_pressure=%d spike=%d burst_us=%u penalty=%u extra=%u discount=%u penalized=%lu discounted=%lu shielded=%lu little_steers=%lu eevdf_fast=%lu eevdf_defer=%lu anchored=%lu memstalls=%lu\n",
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
 			 ms_pressure_now(),
+			 pulsecore_memsched_io_pressure(),
+			 ms_spike_now(),
 			 READ_ONCE(burst_threshold_us),
 			 READ_ONCE(bg_burst_penalty),
 			 READ_ONCE(bg_pressure_extra),

@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v1.0.0 — "Exceed All Limits")
+ * PulseCore - public kernel hook API (v1.2.0 — "LAVD-Sync / FrameFlow")
  *
  * Seven coordinated, KMI-safe Android QoL subsystems + PulseGov CPU &
  * PulseGPU devfreq governors, with zero-overhead compile-time stubs:
- *   ThermFlow (+ThermalPredict), MemPulse (+CompactGuard, SwapFlow, SlabShield),
- *   MemSched (+EEVDF latency, CASS containment, CacheAnchor), FramePulse
- *   (+LaunchPulse, CASS Turbo, RenderSprint, PulseKick), IOFlow (+iowait gate,
- *   WriteFlow), BinderPulse, PulseGuard, PulseGov, and PulseGPU.
+ *   ThermFlow (+DualTherm SoC+Battery fusion & ThermalPredict),
+ *   MemPulse (+CompactGuard, SwapFlow, SlabShield, UID-clean fg_chain),
+ *   MemSched (+TruePSI, LAVD-Lite BORE latency-criticality, EEVDF latency,
+ *             CASS containment, non-starving CacheAnchor),
+ *   FramePulse (+USAP LaunchPulse, FrameIdle VSync guard, RenderSprint VIP,
+ *               CASS tier separation, PulseKick),
+ *   IOFlow (+TruePSI IO congestion, WriteFlow, iowait gate),
+ *   BinderPulse (+VIP transitivity), PulseGuard, PulseGov, and PulseGPU
+ *   (+FrameSmooth asymmetric EMA).
  */
 #ifndef _LINUX_PULSECORE_H
 #define _LINUX_PULSECORE_H
@@ -15,7 +20,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"1.1.0"
+#define PULSECORE_VERSION	"1.2.0"
 
 struct task_struct;
 struct power_supply;
@@ -101,7 +106,7 @@ static inline void pulsecore_get_gov_params(struct pulsecore_gov_params *out)
 	out->up_rate_limit_us = 1000;
 	out->down_rate_limit_us = 8000;
 	out->big_margin = 22;
-	out->little_margin = 16;
+	out->little_margin = 15;
 	out->slope_gain = 96;
 	out->big_knee_pct = 75;
 	out->fg_floor_util = 0;
@@ -112,9 +117,9 @@ static inline void pulsecore_get_gpu_params(struct pulsecore_gpu_params *out)
 		return;
 	out->upthreshold = 80;
 	out->downdiff = 12;
-	out->slope_gain = 96;
-	out->hold_ms = 40;
-	out->floor_pct = 35;
+	out->slope_gain = 88;
+	out->hold_ms = 35;
+	out->floor_pct = 30;
 }
 static inline unsigned int pulsecore_profile_gen(void) { return 0; }
 static inline int pulsecore_decidegc_to_mc(int decidegc)
@@ -144,7 +149,7 @@ static inline int pulsecore_pulsegpu_telemetry(char *buf, size_t size)
 }
 #endif
 
-/* ---- ThermFlow (power_supply hook + thermal headroom) ---- */
+/* ---- ThermFlow (power_supply hook + DualTherm battery/SoC headroom) ---- */
 #ifdef CONFIG_PULSECORE_THERMFLOW
 int pulsecore_thermflow_filter_prop(struct power_supply *psy,
 				    int psp,
@@ -206,7 +211,7 @@ pulsecore_mempulse_scale_slab_scan(unsigned long long delta, int priority)
 }
 #endif
 
-/* ---- MemSched (CFS / EEVDF-latency / PSI / CASS hooks) ---- */
+/* ---- MemSched (CFS / LAVD-Lite / EEVDF-latency / TruePSI / CASS hooks) ---- */
 #ifdef CONFIG_PULSECORE_MEMSCHED
 u64 pulsecore_memsched_scale_vruntime(struct task_struct *t, u64 vdelta,
 				      u64 burst_ns);
@@ -218,9 +223,12 @@ unsigned long pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
 						    unsigned long thresh,
 						    unsigned long max_thresh);
 void pulsecore_memsched_on_memstall(void);
+void pulsecore_memsched_on_memstall_tick(void);
 int pulsecore_memsched_pressure(void);
+int pulsecore_memsched_io_pressure(void);
 bool pulsecore_memsched_task_prefer_little(struct task_struct *p);
-bool pulsecore_memsched_anchor_big(struct task_struct *p);
+bool pulsecore_memsched_anchor_big(struct task_struct *p, bool dst_idle,
+				   u64 delta_ns);
 #else
 static inline u64 pulsecore_memsched_scale_vruntime(struct task_struct *t,
 						    u64 vdelta, u64 burst_ns)
@@ -246,23 +254,29 @@ pulsecore_memsched_scale_sleep_thresh(struct task_struct *p,
 	return thresh;
 }
 static inline void pulsecore_memsched_on_memstall(void) { }
+static inline void pulsecore_memsched_on_memstall_tick(void) { }
 static inline int pulsecore_memsched_pressure(void) { return 0; }
+static inline int pulsecore_memsched_io_pressure(void) { return 0; }
 static inline bool pulsecore_memsched_task_prefer_little(struct task_struct *p)
 {
 	return false;
 }
-static inline bool pulsecore_memsched_anchor_big(struct task_struct *p)
+static inline bool pulsecore_memsched_anchor_big(struct task_struct *p,
+						 bool dst_idle, u64 delta_ns)
 {
 	return false;
 }
 #endif
 
-/* ---- FramePulse + LaunchPulse + RenderSprint (input/fork/sugov/devfreq/cpuidle) ---- */
+/* ---- FramePulse + USAP LaunchPulse + RenderSprint + FrameIdle ---- */
 #ifdef CONFIG_PULSECORE_FRAMEPULSE
 void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 				      int value);
 void pulsecore_framepulse_on_fork(struct task_struct *parent,
 				  struct task_struct *child);
+void pulsecore_framepulse_on_fg_promote(struct task_struct *task,
+					short prev_adj);
+void pulsecore_framepulse_note_vip_cpu(int cpu);
 bool pulsecore_framepulse_boost_active(void);
 bool pulsecore_framepulse_launch_active(void);
 bool pulsecore_is_render_thread(struct task_struct *p);
@@ -276,6 +290,9 @@ static inline void pulsecore_framepulse_input_event(unsigned int type,
 						    int value) { }
 static inline void pulsecore_framepulse_on_fork(struct task_struct *parent,
 						struct task_struct *child) { }
+static inline void pulsecore_framepulse_on_fg_promote(struct task_struct *task,
+						      short prev_adj) { }
+static inline void pulsecore_framepulse_note_vip_cpu(int cpu) { }
 static inline bool pulsecore_framepulse_boost_active(void) { return false; }
 static inline bool pulsecore_framepulse_launch_active(void) { return false; }
 static inline bool pulsecore_is_render_thread(struct task_struct *p)
@@ -328,17 +345,22 @@ pulsecore_ioflow_adjust_dirty_limits(struct task_struct *task,
 				     unsigned long *thresh) { }
 #endif
 
-/* ---- BinderPulse (zero-alloc sync Binder IPC critical-path boost) ---- */
+/* ---- BinderPulse (zero-alloc sync Binder IPC critical-path + VIP transitivity) ---- */
 #ifdef CONFIG_PULSECORE_BINDERPULSE
 void pulsecore_binderpulse_on_sync(struct task_struct *caller,
 				   struct task_struct *target);
 bool pulsecore_binderpulse_is_boosted(struct task_struct *task);
+bool pulsecore_binderpulse_is_vip(struct task_struct *task);
 unsigned int pulsecore_binderpulse_util_floor(struct task_struct *task);
 unsigned int pulsecore_binderpulse_cass_uclamp_min(struct task_struct *task);
 #else
 static inline void pulsecore_binderpulse_on_sync(struct task_struct *caller,
 						 struct task_struct *target) { }
 static inline bool pulsecore_binderpulse_is_boosted(struct task_struct *task)
+{
+	return false;
+}
+static inline bool pulsecore_binderpulse_is_vip(struct task_struct *task)
 {
 	return false;
 }

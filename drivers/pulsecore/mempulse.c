@@ -17,14 +17,16 @@
 #include <linux/sysfs.h>
 #include <linux/string.h>
 #include <linux/percpu.h>
+#include <linux/cred.h>
 #include <linux/sched/signal.h>
 #include "pulsecore_internal.h"
 
-/* MGLRU doc: 1000-2500 ms kills thrash jank; > 3000 ms risks early OOMs. */
+/* MGLRU doc: default 0 lets Android lmkd manage pressure; > 3000 ms risks OOMs. */
 #define MP_MGLRU_TTL_MAX_MS	5000U
 #define MP_TOUCH_TTL_CAP_MS	3000U
 #define MP_FG_COMM_LEN		TASK_COMM_LEN
 #define MP_SWAP_CLUSTER_MAX	4U	/* max 16 pages = 64 KiB swap-in */
+#define MP_ANDROID_APP_UID_MIN	10000U	/* AID_APP_START: exclude root/shell tools */
 
 static atomic_t mp_enabled		= ATOMIC_INIT(1);
 static int swappiness_bias;
@@ -111,9 +113,21 @@ bool mp_task_in_fg_chain(const char *comm)
 	return found;
 }
 
+static inline const char *mp_task_group_comm(struct task_struct *task)
+{
+	return (task && task->group_leader) ?
+		task->group_leader->comm : (task ? task->comm : NULL);
+}
+
+bool mp_task_group_in_fg_chain(struct task_struct *task)
+{
+	return mp_task_in_fg_chain(mp_task_group_comm(task));
+}
+
 /*
- * Record a foreground task's comm into the deduplicated fg chain.
- * Completely lock-free (no spinlocks / IRQ-flag ops inside scheduler rq->lock).
+ * Record a foreground Android app's group-leader comm into the deduplicated
+ * fg_chain. Filters out UID < 10000 shell/system helpers so cat/bash/sh never
+ * evict real foreground apps. Completely lock-free (safe inside rq->lock).
  */
 void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 {
@@ -126,10 +140,12 @@ void pulsecore_mempulse_note_fg_task(struct task_struct *task)
 		return;
 	if (!READ_ONCE(fg_chain_depth))
 		return;
+	if (__kuid_val(task_uid(task)) < MP_ANDROID_APP_UID_MIN)
+		return;
 
-	/* Record thread-group leader comm (package name) so worker threads like
-	 * UnityMain/RenderThread never evict the real app from fg_chain. */
-	comm = task->group_leader ? task->group_leader->comm : task->comm;
+	comm = mp_task_group_comm(task);
+	if (!comm || !comm[0])
+		return;
 
 	/* Race-free fast-path hash filter (no unlocked string read of fg_chain). */
 	h = mp_comm_hash(comm);
@@ -216,7 +232,7 @@ bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
 			prot = true;
 	}
 
-	if (!prot && mp_task_in_fg_chain(task->comm))
+	if (!prot && mp_task_group_in_fg_chain(task))
 		prot = true;
 
 	if (prot)
@@ -270,7 +286,7 @@ unsigned int pulsecore_mempulse_swap_cluster(struct task_struct *task,
 		return base_cluster;
 
 	if (pulsecore_binderpulse_is_boosted(task) ||
-	    mp_task_in_fg_chain(task->comm)) {
+	    mp_task_group_in_fg_chain(task)) {
 		is_fg = true;
 	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
 		   task_nice(task) >= 5) {
@@ -289,7 +305,8 @@ unsigned int pulsecore_mempulse_swap_cluster(struct task_struct *task,
 					    READ_ONCE(fg_swap_cluster),
 					    MP_SWAP_CLUSTER_MAX);
 
-		if (pulsecore_guard_boost_scale() < PC_FP_ONE && target > 1)
+		if ((pulsecore_guard_boost_scale() < PC_FP_ONE ||
+		     pulsecore_memsched_pressure() >= 512) && target > 1)
 			target = 1;
 		if (target > base_cluster) {
 			raw_cpu_inc(mp_swap_fg_boosted);

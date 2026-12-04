@@ -18,6 +18,7 @@
 #include <linux/sysfs.h>
 #include <linux/time64.h>
 #include <linux/topology.h>
+#include <linux/pulsecore.h>
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
@@ -103,6 +104,10 @@ void check_for_task_rotation(struct rq *src_rq)
 		    curr_task->sched_class != &fair_sched_class ||
 		    task_fits_capacity(task_util_orig(curr_task), capacity_of(i)))
 			continue;
+#ifdef CONFIG_PULSECORE
+		if (pulsecore_cass_prefer_little(curr_task))
+			continue;
+#endif
 
 		wait = wc - curr_task->last_enqueue_ts;
 		if (wait > max_wait) {
@@ -122,6 +127,11 @@ void check_for_task_rotation(struct rq *src_rq)
 
 		if (rq->curr->sched_class != &fair_sched_class)
 			continue;
+#ifdef CONFIG_PULSECORE
+		if (pulsecore_is_render_thread(rq->curr) ||
+		    pulsecore_binderpulse_is_vip(rq->curr))
+			continue;
+#endif
 
 		if (rq->nr_running > 1)
 			continue;
@@ -150,6 +160,14 @@ void check_for_task_rotation(struct rq *src_rq)
 			double_rq_unlock(src_rq, dst_rq);
 			return;
 		}
+#ifdef CONFIG_PULSECORE
+		if (pulsecore_cass_prefer_little(src_rq->curr) ||
+		    pulsecore_is_render_thread(dst_rq->curr) ||
+		    pulsecore_binderpulse_is_vip(dst_rq->curr)) {
+			double_rq_unlock(src_rq, dst_rq);
+			return;
+		}
+#endif
 
 		get_task_struct(src_rq->curr);
 		get_task_struct(dst_rq->curr);

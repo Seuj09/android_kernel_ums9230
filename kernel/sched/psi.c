@@ -856,6 +856,9 @@ void psi_memstall_tick(struct task_struct *task, int cpu)
 	struct psi_group *group;
 	void *iter = NULL;
 
+#ifdef CONFIG_PULSECORE_MEMSCHED
+	pulsecore_memsched_on_memstall_tick();
+#endif
 	while ((group = iterate_groups(task, &iter))) {
 		struct psi_group_cpu *groupc;
 
@@ -914,10 +917,6 @@ void psi_memstall_enter(unsigned long *flags)
 	*flags = current->flags & PF_MEMSTALL;
 	if (*flags)
 		return;
-
-#ifdef CONFIG_PULSECORE_MEMSCHED
-	pulsecore_memsched_on_memstall();
-#endif
 	/*
 	 * PF_MEMSTALL setting & accounting needs to be atomic wrt
 	 * changes to the task's scheduling state, otherwise we can

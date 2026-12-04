@@ -86,8 +86,8 @@
  *    over Tier 2 due to their calculated deadlines).
  */
 
-// Global variable to control the latency (tuned for half-duplex eMMC 5.1 gaming)
-static u64 default_global_latency_window            =  8000000ULL;
+// Global variable to control the latency (tuned for 5ms-base eMMC 5.1 CMDQ/HSQ pipelining)
+static u64 default_global_latency_window            = 18000000ULL;
 static u64 default_global_latency_window_rotational = 22000000ULL;
 // Ratio below which batch queues should be refilled
 static u8  default_bq_refill_below_ratio = 20;
@@ -121,7 +121,7 @@ enum adios_optype {
 
 // Latency targets for each operation type
 static u64 default_latency_target[ADIOS_OPTYPES] = {
-	[ADIOS_READ]    =     1ULL * NSEC_PER_MSEC,
+	[ADIOS_READ]    =     2ULL * NSEC_PER_MSEC,
 	[ADIOS_WRITE]   =  2000ULL * NSEC_PER_MSEC,
 	[ADIOS_DISCARD] =  8000ULL * NSEC_PER_MSEC,
 	[ADIOS_OTHER]   =     0ULL * NSEC_PER_MSEC,
@@ -130,7 +130,7 @@ static u64 default_latency_target[ADIOS_OPTYPES] = {
 // Maximum batch size limits for each operation type
 static u32 default_batch_limit[ADIOS_OPTYPES] = {
 	[ADIOS_READ]    = 36,
-	[ADIOS_WRITE]   = 16,
+	[ADIOS_WRITE]   =  8,
 	[ADIOS_DISCARD] =  1,
 	[ADIOS_OTHER]   =  1,
 };

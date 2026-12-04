@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore (v0.9.0) - internal shared types, profile table, telemetry, and
+ * PulseCore (v1.2.0) - internal shared types, profile table, telemetry, and
  * subsystem lifecycle. Internal to drivers/pulsecore/.
  */
 #ifndef _PULSECORE_INTERNAL_H
@@ -99,11 +99,16 @@ static inline int tf_telemetry_snprint(char *buf, size_t size) { return 0; }
 int __init mempulse_init(void);
 void mempulse_exit(void);
 bool mp_task_in_fg_chain(const char *comm);
+bool mp_task_group_in_fg_chain(struct task_struct *task);
 int mp_telemetry_snprint(char *buf, size_t size);
 #else
 static inline int __init mempulse_init(void) { return 0; }
 static inline void mempulse_exit(void) { }
 static inline bool mp_task_in_fg_chain(const char *comm) { return false; }
+static inline bool mp_task_group_in_fg_chain(struct task_struct *task)
+{
+	return false;
+}
 static inline int mp_telemetry_snprint(char *buf, size_t size) { return 0; }
 #endif
 

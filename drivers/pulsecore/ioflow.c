@@ -75,7 +75,7 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 		return max_pages;
 
 	if (pulsecore_binderpulse_is_boosted(task) ||
-	    mp_task_in_fg_chain(task->comm)) {
+	    mp_task_group_in_fg_chain(task)) {
 		is_fg = true;
 	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
 		   task_nice(task) >= 5) {
@@ -116,7 +116,8 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 	}
 
 	if (is_bg && (pulsecore_framepulse_boost_active() ||
-		      pulsecore_memsched_pressure() >= 256)) {
+		      pulsecore_memsched_pressure() >= 256 ||
+		      pulsecore_memsched_io_pressure() >= 192)) {
 		unsigned int pct = READ_ONCE(bg_ra_cap_pct);
 
 		if (pct < 100) {
@@ -174,8 +175,8 @@ unsigned long pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
 		return boost;
 	}
 
-	scale = (pulsecore_thermflow_headroom() *
-		 pulsecore_guard_boost_scale()) >> 10;
+	scale = min(pulsecore_thermflow_headroom(),
+		    pulsecore_guard_boost_scale());
 	eff_scale = max(scale, 256U);
 	if (eff_scale < PC_FP_ONE) {
 		cap = (boost * eff_scale) >> 10;
@@ -222,7 +223,7 @@ void pulsecore_ioflow_adjust_dirty_limits(struct task_struct *task,
 		return;
 
 	if (pulsecore_binderpulse_is_boosted(task) ||
-	    mp_task_in_fg_chain(task->comm)) {
+	    mp_task_group_in_fg_chain(task)) {
 		is_fg = true;
 	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
 		   task_nice(task) >= 5) {
@@ -246,7 +247,8 @@ void pulsecore_ioflow_adjust_dirty_limits(struct task_struct *task,
 
 	if (is_bg && !pulsecore_guard_is_degraded() &&
 	    (pulsecore_framepulse_boost_active() ||
-	     pulsecore_memsched_pressure() >= 128)) {
+	     pulsecore_memsched_pressure() >= 128 ||
+	     pulsecore_memsched_io_pressure() >= 192)) {
 		*thresh = t - (t >> 2);
 		*bg_thresh = bg - (bg >> 2);
 		raw_cpu_inc(io_stat_wb_bg_paced);

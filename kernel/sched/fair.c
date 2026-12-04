@@ -7923,8 +7923,14 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	if (arch_scale_cpu_capacity(env->src_cpu) >
 	    arch_scale_cpu_capacity(env->dst_cpu) &&
 	    env->src_rq->nr_running <= 2 &&
-	    pulsecore_memsched_anchor_big(p))
-		return 0;
+	    env->sd->nr_balance_failed == 0) {
+		s64 delta = rq_clock_task(env->src_rq) - p->se.exec_start;
+		u64 delta_ns = (delta > 0) ? (u64)delta : 0ULL;
+
+		if (pulsecore_memsched_anchor_big(p, env->idle != CPU_NOT_IDLE,
+						  delta_ns))
+			return 0;
+	}
 #endif
 
 	/*

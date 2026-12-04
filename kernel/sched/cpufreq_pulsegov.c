@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * PulseGov (PulseCore v0.9.0) — Scheduler-driven, closed-loop mobile CPUFreq
+ * PulseGov (PulseCore v1.2.0) — Scheduler-driven, closed-loop mobile CPUFreq
  * governor for big.LITTLE Android kernels (100% GKI 5.4 KMI-safe).
  *
- * Innovations:
- *  1. PulseLead (PELT Acceleration Predictor): tracks positive per-CPU util
- *     velocity over <= 16 ms windows and injects a bounded predictive lead
- *     before PELT's 32 ms half-life finishes climbing, decaying immediately on
- *     steady or falling load.
- *  2. ClusterMorph (Dual-Cluster Shaping): auto-detects Little (cap < 1024)
- *     vs Big (cap == 1024) clusters; applies efficiency curves on Little cores
- *     and responsive headroom + early knee snap-to-max on Big cores.
- *  3. ReflexRamp (Asymmetric Up/Down + Zero-Delay Event Bypass): separate
- *     up_rate_limit_us and down_rate_limit_us, with 0 us instant ramp-up on
- *     FramePulse touch/scroll, LaunchPulse cold launch, and BinderPulse IPC.
- *  4. GraceDrop (Idle-Exit Decay) + Top-App Sustained Floor: resets stale holds
- *     after long idle gaps while holding a thermal-derated fg_floor_util for
- *     active top-app (oom_score_adj == 0) workloads in smooth/gaming/ultra.
- *  5. Native Closed-Loop Coupling: directly honors UCLAMP_MAX, IOFlow iowait
- *     gating, ThermFlow thermal headroom, PulseGuard health scaling, and live
- *     PulseCore 6-profile morphing (with per-policy sysfs manual override).
+ * Innovations & v1.2.0 Fixes:
+ *  1. PulseLead (Noise-Gated PELT Acceleration Predictor): computes positive
+ *     util velocity ONLY on the updating CPU over [1 ms .. 16 ms] windows with
+ *     delta >= 16, eliminating 6-core cross-CPU prev_util thrashing & noise.
+ *  2. Zero Remote-CPU UAF Risk: caches per-CPU VIP / top-app / BinderPulse
+ *     metadata strictly on the local CPU while its rq->lock is held.
+ *  3. ClusterMorph (Dual-Cluster Shaping): auto-detects Little vs Big clusters
+ *     and applies efficiency curves on Little + responsive headroom & knee
+ *     snap-to-max on Big cores.
+ *  4. ReflexRamp + GraceDrop: asymmetric up/down rate limits with 0 us bypass
+ *     on touch/launch/Binder/VIP, plus active GraceDrop on idle clusters and
+ *     fixed limits_changed + sched_clock() domain alignment in PulseKick.
+ *  5. Native FrameIdle Coupling: stamps active RenderSprint/Binder VIP CPUs so
+ *     cpuidle skips 8 ms deep power-down between 30/60/90 FPS frames.
  */
 #define pr_fmt(fmt) "pulsegov: " fmt
 
@@ -27,12 +24,16 @@
 
 #include <linux/sched/cpufreq.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/clock.h>
 #include <linux/pulsecore.h>
 #include <trace/events/power.h>
 
 #define PGOV_IOWAIT_MIN		(SCHED_CAPACITY_SCALE / 8)
+#define PGOV_SLOPE_MIN_NS	(1ULL * NSEC_PER_MSEC)
 #define PGOV_SLOPE_WINDOW_NS	(16ULL * NSEC_PER_MSEC)
-#define PGOV_IDLE_RESET_MULT	2
+#define PGOV_SLOPE_MIN_DELTA	16UL
+#define PGOV_FG_ACTIVE_UTIL	32UL
+#define PGOV_IDLE_DROP_UTIL	32UL
 #define PGOV_MAX_POLICIES	4U
 
 struct pgov_tunables {
@@ -79,6 +80,11 @@ struct pgov_cpu {
 	bool			iowait_boost_pending;
 	unsigned int		iowait_boost;
 	u64			last_update;
+
+	/* Cached under local rq->lock (safe to read from sibling CPUs). */
+	bool			curr_is_vip;
+	bool			curr_is_top;
+	unsigned int		curr_bp_floor;
 
 	unsigned long		prev_util;
 	u64			prev_util_time;
@@ -135,13 +141,37 @@ static inline bool pgov_task_is_top_app(struct task_struct *p)
 {
 	if (!p || (p->flags & (PF_KTHREAD | PF_EXITING)))
 		return false;
-	if (pulsecore_is_render_thread(p))
-		return true;
 	if (p->policy == SCHED_BATCH || p->policy == SCHED_IDLE)
 		return false;
 	if (task_nice(p) >= 5)
 		return false;
 	return likely(p->signal) && READ_ONCE(p->signal->oom_score_adj) == 0;
+}
+
+/*
+ * Must ONLY be called on the local updating CPU whose rq->lock is held.
+ * Caches task classification so sibling CPUs never dereference remote rq->curr.
+ */
+static inline void pgov_update_local_meta(struct pgov_cpu *pg_cpu)
+{
+	struct rq *rq = cpu_rq(pg_cpu->cpu);
+	struct task_struct *curr = rq->curr;
+
+	if (rq->cfs.h_nr_running > 0 && curr &&
+	    !(curr->flags & (PF_KTHREAD | PF_EXITING))) {
+		bool is_vip = pulsecore_is_render_thread(curr) ||
+			      pulsecore_binderpulse_is_vip(curr);
+
+		pg_cpu->curr_is_vip = is_vip;
+		pg_cpu->curr_is_top = is_vip || pgov_task_is_top_app(curr);
+		pg_cpu->curr_bp_floor = pulsecore_binderpulse_util_floor(curr);
+		if (is_vip)
+			pulsecore_framepulse_note_vip_cpu(pg_cpu->cpu);
+	} else {
+		pg_cpu->curr_is_vip = false;
+		pg_cpu->curr_is_top = false;
+		pg_cpu->curr_bp_floor = 0;
+	}
 }
 
 /* Self-contained PELT+UCLAMP+RT+DL+IRQ util (zero dependency on schedutil.o). */
@@ -173,7 +203,7 @@ static unsigned long pgov_cpu_util(int cpu, unsigned long util_cfs,
 }
 
 static unsigned long pgov_get_util(struct pgov_cpu *pg_cpu, u64 time,
-				   bool *reflex_out)
+				   bool is_self, bool *reflex_out)
 {
 	struct pgov_policy *pg_policy = pg_cpu->pg_policy;
 	struct pgov_tunables *tun = pg_policy->tunables;
@@ -190,39 +220,56 @@ static unsigned long pgov_get_util(struct pgov_cpu *pg_cpu, u64 time,
 	raw_util = pgov_cpu_util(pg_cpu->cpu, util_cfs, max);
 	util = raw_util;
 
-	/* 1. PulseLead: PELT acceleration derivative predictor on rising bursts. */
-	if (rq->cfs.h_nr_running > 0 && budget > 0) {
-		unsigned int gain = READ_ONCE(tun->slope_gain);
-		u64 dt = time - pg_cpu->prev_util_time;
+	/*
+	 * 1. PulseLead: PELT acceleration derivative predictor.
+	 * Only evaluated on the updating CPU (is_self) over [1ms..16ms] windows
+	 * with du >= 16 so sibling cluster callbacks never clobber prev_util or
+	 * spam leads on 1-unit PELT jitter.
+	 */
+	if (is_self) {
+		if (rq->cfs.h_nr_running > 0 && budget > 0) {
+			unsigned int gain = READ_ONCE(tun->slope_gain);
+			s64 dt = (s64)(time - pg_cpu->prev_util_time);
 
-		if (gain && dt > 0 && dt <= PGOV_SLOPE_WINDOW_NS &&
-		    raw_util > pg_cpu->prev_util) {
-			unsigned long du = raw_util - pg_cpu->prev_util;
-			unsigned long lead = (du * gain) >> 8;
+			if (gain && dt >= (s64)PGOV_SLOPE_MIN_NS &&
+			    dt <= (s64)PGOV_SLOPE_WINDOW_NS &&
+			    raw_util > pg_cpu->prev_util + PGOV_SLOPE_MIN_DELTA) {
+				unsigned long du = raw_util - pg_cpu->prev_util;
+				unsigned long lead = (du * gain) >> 8;
 
-			lead = (lead * budget) >> 10;
-			if (lead > (max >> 2))
-				lead = max >> 2;
-			if (lead) {
-				util = min(max, raw_util + lead);
-				raw_cpu_inc(pgov_stat_leads);
+				lead = (lead * budget) >> 10;
+				if (lead > (max >> 2))
+					lead = max >> 2;
+				if (lead) {
+					util = min(max, raw_util + lead);
+					raw_cpu_inc(pgov_stat_leads);
+				}
 			}
 		}
+		if ((s64)(time - pg_cpu->prev_util_time) >= (s64)PGOV_SLOPE_MIN_NS ||
+		    pg_cpu->prev_util_time == 0) {
+			pg_cpu->prev_util = raw_util;
+			pg_cpu->prev_util_time = time;
+		}
 	}
-	/* Store raw (unboosted) util so consecutive rising ticks don't oscillate. */
-	pg_cpu->prev_util = raw_util;
-	pg_cpu->prev_util_time = time;
 
-	/* 2. FramePulse + LaunchPulse + BinderPulse + Top-App sustained floor. */
+	/* 2. FramePulse + LaunchPulse + BinderPulse + active VIP/Top-App floor. */
 	if (rq->cfs.h_nr_running > 0) {
 		unsigned int fp_floor = pulsecore_framepulse_util_floor();
-		unsigned int bp_floor = pulsecore_binderpulse_util_floor(rq->curr);
+		unsigned int bp_floor = pg_cpu->curr_bp_floor;
 		unsigned int pc_floor = max(fp_floor, bp_floor);
 
-		if (fp_floor || bp_floor)
+		if (fp_floor || bp_floor || pg_cpu->curr_is_vip)
 			reflex = true;
 
-		if (budget > 0 && pgov_task_is_top_app(rq->curr)) {
+		/*
+		 * Apply sustained fg_floor_util to active VIP render/game/IPC
+		 * threads unconditionally, and to generic top-app threads only
+		 * when actively loaded (raw_util >= 32) so idle wakeups rest.
+		 */
+		if (budget > 0 &&
+		    (pg_cpu->curr_is_vip ||
+		     (pg_cpu->curr_is_top && raw_util >= PGOV_FG_ACTIVE_UTIL))) {
 			unsigned int fg_fl = (READ_ONCE(tun->fg_floor_util) *
 					      budget) >> 10;
 
@@ -277,7 +324,8 @@ static void pgov_iowait_boost(struct pgov_cpu *pg_cpu, u64 time,
 }
 
 static unsigned long pgov_iowait_apply(struct pgov_cpu *pg_cpu, u64 time,
-				       unsigned long util, unsigned long max)
+				       unsigned long util, unsigned long max,
+				       bool is_self)
 {
 	unsigned long boost;
 	struct rq *rq;
@@ -306,7 +354,10 @@ static unsigned long pgov_iowait_apply(struct pgov_cpu *pg_cpu, u64 time,
 			boost = umax;
 	}
 #endif
-	boost = pulsecore_ioflow_cap_iowait_boost(rq->curr, boost, max);
+	if (is_self)
+		boost = pulsecore_ioflow_cap_iowait_boost(rq->curr, boost, max);
+	else if (!pg_cpu->curr_is_top && !pulsecore_framepulse_boost_active())
+		boost = min(boost, max >> 2);
 	return max(boost, util);
 }
 
@@ -320,6 +371,7 @@ static unsigned int pgov_get_next_freq(struct pgov_policy *pg_policy,
 	unsigned int budget = pgov_budget_scale();
 	int margin;
 	unsigned long knee_util;
+	bool force_update;
 
 	margin = pg_policy->is_big_cluster ?
 		 READ_ONCE(tun->big_margin) : READ_ONCE(tun->little_margin);
@@ -348,7 +400,10 @@ static unsigned int pgov_get_next_freq(struct pgov_policy *pg_policy,
 	if (freq > policy->max)
 		freq = policy->max;
 
-	if (freq == pg_policy->cached_raw_freq && !pg_policy->need_freq_update)
+	/* Honor limits_changed immediately instead of returning a stale cache. */
+	force_update = READ_ONCE(pg_policy->limits_changed) ||
+		       pg_policy->need_freq_update;
+	if (freq == pg_policy->cached_raw_freq && !force_update)
 		return pg_policy->next_freq;
 
 	pg_policy->need_freq_update = false;
@@ -357,12 +412,16 @@ static unsigned int pgov_get_next_freq(struct pgov_policy *pg_policy,
 }
 
 static bool pgov_should_commit(struct pgov_policy *pg_policy, u64 time,
-			       unsigned int next_freq, bool reflex)
+			       unsigned int next_freq, bool reflex,
+			       unsigned long max_util)
 {
 	struct pgov_tunables *tun = pg_policy->tunables;
-	s64 delta_ns = time - pg_policy->last_freq_update_time;
+	s64 delta_ns = (s64)(time - pg_policy->last_freq_update_time);
 	s64 up_delay_ns = (s64)READ_ONCE(tun->up_rate_limit_us) * NSEC_PER_USEC;
 	s64 down_delay_ns = (s64)READ_ONCE(tun->down_rate_limit_us) * NSEC_PER_USEC;
+
+	if (unlikely(delta_ns < 0))
+		delta_ns = 0;
 
 	if (unlikely(READ_ONCE(pg_policy->limits_changed))) {
 		WRITE_ONCE(pg_policy->limits_changed, false);
@@ -377,7 +436,7 @@ static bool pgov_should_commit(struct pgov_policy *pg_policy, u64 time,
 		return false;
 
 	if (next_freq > pg_policy->next_freq) {
-		/* ReflexRamp: bypass up_rate_limit on touch/launch/Binder IPC. */
+		/* ReflexRamp: bypass up_rate_limit on touch/launch/Binder/VIP. */
 		if (reflex) {
 			raw_cpu_inc(pgov_stat_reflex);
 		} else if (delta_ns < up_delay_ns) {
@@ -385,8 +444,11 @@ static bool pgov_should_commit(struct pgov_policy *pg_policy, u64 time,
 		}
 		raw_cpu_inc(pgov_stat_ups);
 	} else {
-		/* GraceDrop: skip hold after a long idle gap; hold during frames. */
-		if (delta_ns < down_delay_ns)
+		/* GraceDrop: halve hold delay when the whole cluster is idle. */
+		s64 eff_down = (max_util < PGOV_IDLE_DROP_UTIL && !reflex) ?
+			       (down_delay_ns >> 1) : down_delay_ns;
+
+		if (delta_ns < eff_down)
 			return false;
 		raw_cpu_inc(pgov_stat_downs);
 	}
@@ -397,11 +459,12 @@ static bool pgov_should_commit(struct pgov_policy *pg_policy, u64 time,
 }
 
 static void pgov_commit(struct pgov_policy *pg_policy, u64 time,
-			unsigned int next_freq, bool reflex)
+			unsigned int next_freq, bool reflex,
+			unsigned long max_util)
 {
 	struct cpufreq_policy *policy = pg_policy->policy;
 
-	if (!pgov_should_commit(pg_policy, time, next_freq, reflex))
+	if (!pgov_should_commit(pg_policy, time, next_freq, reflex, max_util))
 		return;
 
 	if (policy->fast_switch_enabled) {
@@ -430,18 +493,19 @@ static void pgov_update_single(struct update_util_data *hook, u64 time,
 		return;
 
 	pgov_sync_profile_if_needed(pg_policy->tunables);
+	pgov_update_local_meta(pg_cpu);
 	pgov_iowait_boost(pg_cpu, time, flags);
 	pg_cpu->last_update = time;
 
-	util = pgov_get_util(pg_cpu, time, &reflex);
+	util = pgov_get_util(pg_cpu, time, true, &reflex);
 	max = pg_cpu->max;
-	util = pgov_iowait_apply(pg_cpu, time, util, max);
+	util = pgov_iowait_apply(pg_cpu, time, util, max, true);
 
 	if (cpu_bw_dl(cpu_rq(pg_cpu->cpu)) > pg_cpu->bw_dl)
 		WRITE_ONCE(pg_policy->limits_changed, true);
 
 	next_f = pgov_get_next_freq(pg_policy, util, max);
-	pgov_commit(pg_policy, time, next_f, reflex);
+	pgov_commit(pg_policy, time, next_f, reflex, util);
 }
 
 static void pgov_update_shared(struct update_util_data *hook, u64 time,
@@ -460,25 +524,31 @@ static void pgov_update_shared(struct update_util_data *hook, u64 time,
 	raw_spin_lock(&pg_policy->update_lock);
 
 	pgov_sync_profile_if_needed(pg_policy->tunables);
+	pgov_update_local_meta(pg_cpu);
 	pgov_iowait_boost(pg_cpu, time, flags);
 	pg_cpu->last_update = time;
 
 	for_each_cpu(j, policy->cpus) {
 		struct pgov_cpu *j_cpu = &per_cpu(pgov_cpu, j);
+		bool is_self = (j_cpu == pg_cpu);
 		bool j_ref = false;
 		unsigned long j_util, j_max;
-		s64 delta_ns = time - j_cpu->last_update;
+		s64 delta_ns = (s64)(time - j_cpu->last_update);
 
 		if (delta_ns > TICK_NSEC) {
 			j_cpu->iowait_boost = 0;
 			j_cpu->iowait_boost_pending = false;
-			if (idle_cpu(j))
+			if (!is_self && idle_cpu(j)) {
+				j_cpu->curr_is_vip = false;
+				j_cpu->curr_is_top = false;
+				j_cpu->curr_bp_floor = 0;
 				continue;
+			}
 		}
 
-		j_util = pgov_get_util(j_cpu, time, &j_ref);
+		j_util = pgov_get_util(j_cpu, time, is_self, &j_ref);
 		j_max = j_cpu->max;
-		j_util = pgov_iowait_apply(j_cpu, time, j_util, j_max);
+		j_util = pgov_iowait_apply(j_cpu, time, j_util, j_max, is_self);
 
 		if (j_ref)
 			reflex = true;
@@ -492,7 +562,7 @@ static void pgov_update_shared(struct update_util_data *hook, u64 time,
 		WRITE_ONCE(pg_policy->limits_changed, true);
 
 	next_f = pgov_get_next_freq(pg_policy, max_util, max_cap);
-	pgov_commit(pg_policy, time, next_f, reflex);
+	pgov_commit(pg_policy, time, next_f, reflex, max_util);
 
 	raw_spin_unlock(&pg_policy->update_lock);
 }
@@ -522,9 +592,10 @@ static void pgov_irq_work(struct irq_work *irq_work)
 }
 
 /*
- * PulseKick (v1.0.0): IRQ-safe, lock-free proactive cross-cluster frequency
- * pre-warm triggered on touch-down and cold app launch so the 2x Cortex-A75
- * big cluster is ALREADY spun up before RenderThread's first instruction!
+ * PulseKick (v1.2.0): IRQ-safe, lock-free proactive cross-cluster frequency
+ * pre-warm triggered on touch-down and cold/USAP app launch so the 2x A75
+ * big cluster is already spun up before RenderThread's first instruction.
+ * Uses sched_clock() to match rq_clock(rq) domain cleanly.
  */
 void pulsecore_pulsegov_kick(unsigned int util_floor)
 {
@@ -532,6 +603,7 @@ void pulsecore_pulsegov_kick(unsigned int util_floor)
 	unsigned long last = (unsigned long)atomic_long_read(&pgov_last_kick_jiffies);
 	unsigned long min_gap = max_t(unsigned long, msecs_to_jiffies(8), 1UL);
 	unsigned int budget, eff_floor, i;
+	u64 now_ns;
 
 	if (!util_floor || !atomic_read(&pgov_active_policies))
 		return;
@@ -548,6 +620,8 @@ void pulsecore_pulsegov_kick(unsigned int util_floor)
 	if (atomic_long_cmpxchg(&pgov_last_kick_jiffies, (long)last,
 				(long)now) != (long)last)
 		return;
+
+	now_ns = sched_clock();
 
 	rcu_read_lock();
 	for (i = 0; i < PGOV_MAX_POLICIES; i++) {
@@ -569,15 +643,29 @@ void pulsecore_pulsegov_kick(unsigned int util_floor)
 		target = cpufreq_driver_resolve_freq(policy, raw_f);
 
 		if (target > pg_policy->next_freq) {
-			pg_policy->next_freq = target;
-			pg_policy->cached_raw_freq = raw_f;
-			pg_policy->last_freq_update_time = ktime_get_ns();
-			if (!policy->fast_switch_enabled &&
-			    !pg_policy->work_in_progress) {
-				pg_policy->work_in_progress = true;
-				irq_work_queue(&pg_policy->irq_work);
+			if (policy->fast_switch_enabled) {
+				if (cpufreq_this_cpu_can_update(policy)) {
+					unsigned int switched =
+						cpufreq_driver_fast_switch(policy, target);
+
+					if (switched) {
+						policy->cur = switched;
+						pg_policy->next_freq = target;
+						pg_policy->cached_raw_freq = raw_f;
+						pg_policy->last_freq_update_time = now_ns;
+						raw_cpu_inc(pgov_stat_kicks);
+					}
+				}
+			} else {
+				pg_policy->next_freq = target;
+				pg_policy->cached_raw_freq = raw_f;
+				pg_policy->last_freq_update_time = now_ns;
+				if (!pg_policy->work_in_progress) {
+					pg_policy->work_in_progress = true;
+					irq_work_queue(&pg_policy->irq_work);
+				}
+				raw_cpu_inc(pgov_stat_kicks);
 			}
-			raw_cpu_inc(pgov_stat_kicks);
 		}
 		raw_spin_unlock_irqrestore(&pg_policy->update_lock, flags);
 	}

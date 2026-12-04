@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * PulseGPU (PulseCore v0.9.0) — Closed-loop GPU/devfreq governor with
- * predictive FrameLead load velocity, FrameLock anti-yo-yo hold, interactive
- * FramePulse/LaunchPulse/BinderPulse floor coupling, and ThermFlow x PulseGuard
- * thermal/stability self-scaling.
+ * PulseGPU (PulseCore v1.2.0) — Closed-loop GPU/devfreq governor with:
+ *  - FrameSmooth: asymmetric Exponential Moving Average (instant attack on
+ *    rising GPU frames, smooth 3/4 decay across inter-frame VSync gaps so
+ *    30/60 FPS games don't prematurely downclock without baking on idle).
+ *  - FrameLead: noise-gated GPU load velocity boost (delta >= 4%).
+ *  - FrameLock: fixed anti-yo-yo hold (arms strictly on upward transitions or
+ *    genuine >= up_th demand, eliminating infinite self-re-arming at 650 MHz).
+ *  - Interactive FramePulse/LaunchPulse/Sustained Gaming floor & DualTherm x
+ *    PulseGuard thermal/stability self-scaling.
  *
  * 100% GKI 5.4 KMI-safe: zero changes to struct devfreq (tracks per-device
- * state in a small internal slot table). Strictly opt-in per devfreq node —
- * never overrides Unisoc hardware DVFS governors (sprd_vote, dpu/vsp/gsp).
+ * state in a small internal slot table). Strictly opt-in per devfreq node.
  */
 #define pr_fmt(fmt) "pulsegpu: " fmt
 
@@ -21,11 +25,14 @@
 #include <linux/pulsecore.h>
 #include "governor.h"
 
-#define PGPU_MAX_DEVS	8U
+#define PGPU_MAX_DEVS		8U
+#define PGPU_LEAD_MIN_DELTA	4U
+#define PGPU_GAME_FLOOR_BUSY	25U	/* real 3D frame load (not 2D redraw) */
 
 struct pgpu_slot {
 	struct devfreq	*df;
 	unsigned int	prev_busy_pct;
+	unsigned int	ema_busy_x16;	/* fixed-point busy_pct << 4 */
 	unsigned long	hold_until_jiffies;
 	unsigned long	held_freq;
 };
@@ -62,6 +69,7 @@ static struct pgpu_slot *pgpu_find_or_alloc_slot(struct devfreq *df)
 	}
 	if (empty) {
 		empty->prev_busy_pct = 0;
+		empty->ema_busy_x16 = 0;
 		empty->hold_until_jiffies = jiffies;
 		empty->held_freq = 0;
 		WRITE_ONCE(empty->df, df);
@@ -77,6 +85,7 @@ static void pgpu_release_slot(struct devfreq *df)
 		if (READ_ONCE(pgpu_slots[i].df) == df) {
 			WRITE_ONCE(pgpu_slots[i].df, NULL);
 			pgpu_slots[i].prev_busy_pct = 0;
+			pgpu_slots[i].ema_busy_x16 = 0;
 			pgpu_slots[i].held_freq = 0;
 			return;
 		}
@@ -113,7 +122,7 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 	struct devfreq_dev_status *stat;
 	struct pulsecore_gpu_params cfg;
 	struct pgpu_slot *slot;
-	unsigned int busy_pct, eff_busy, up_th, down_diff, budget;
+	unsigned int busy_pct, smooth_busy, eff_busy, up_th, down_diff, budget;
 	unsigned long target, floor_f = 0;
 	bool interactive;
 	int err;
@@ -157,8 +166,7 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 	/*
 	 * When Mali resets counters between polls (total_time == 0), hold the
 	 * current frequency (or min_freq if uninitialized) instead of slamming
-	 * DEVFREQ_MAX_FREQ, which otherwise causes 40 Hz 384<->650 MHz voltage
-	 * ping-pong when polling_interval approaches Mali's dvfs_period.
+	 * DEVFREQ_MAX_FREQ, preventing 40 Hz 384<->650 MHz voltage ping-pong.
 	 */
 	if (stat->total_time == 0) {
 		*freq = stat->current_frequency ? stat->current_frequency :
@@ -182,11 +190,28 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 	busy_pct = (unsigned int)min_t(unsigned long,
 				       (stat->busy_time * 100UL) / stat->total_time,
 				       100UL);
-	eff_busy = busy_pct;
+	smooth_busy = busy_pct;
 
-	/* 1. FrameLead: predictive GPU load derivative boost on rising frames. */
+	/*
+	 * 1. FrameSmooth asymmetric EMA:
+	 *    - Rising load: instant attack (zero ramp delay on heavy frames).
+	 *    - Falling load: 3/4 decay bridges VSync gaps cleanly without
+	 *      locking max clocks when the GPU actually goes idle.
+	 */
+	if (slot) {
+		unsigned int cur_x16 = busy_pct << 4;
+
+		if (cur_x16 >= slot->ema_busy_x16)
+			slot->ema_busy_x16 = cur_x16;
+		else
+			slot->ema_busy_x16 = (slot->ema_busy_x16 * 3U + cur_x16) >> 2;
+		smooth_busy = (slot->ema_busy_x16 + 8U) >> 4;
+	}
+	eff_busy = smooth_busy;
+
+	/* 2. FrameLead: predictive GPU load derivative boost on rising surges. */
 	if (slot && cfg.slope_gain && budget > 0 &&
-	    busy_pct > slot->prev_busy_pct) {
+	    busy_pct >= slot->prev_busy_pct + PGPU_LEAD_MIN_DELTA) {
 		unsigned int delta = busy_pct - slot->prev_busy_pct;
 		unsigned int lead = (delta * cfg.slope_gain) >> 8;
 
@@ -194,14 +219,17 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		if (lead > 30U)
 			lead = 30U;
 		if (lead) {
-			eff_busy = min(busy_pct + lead, 100U);
+			unsigned int led = min(busy_pct + lead, 100U);
+
+			if (led > eff_busy)
+				eff_busy = led;
 			raw_cpu_inc(pgpu_stat_leads);
 		}
 	}
 	if (slot)
 		slot->prev_busy_pct = busy_pct;
 
-	/* 2. Target frequency calculation with asymmetric hysteresis. */
+	/* 3. Target frequency calculation with asymmetric hysteresis. */
 	if (eff_busy >= up_th) {
 		target = DEVFREQ_MAX_FREQ;
 	} else if (eff_busy >= up_th - down_diff) {
@@ -214,12 +242,12 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		target = (unsigned long)div_u64(a, denom);
 	}
 
-	/* 3. Interactive FramePulse / LaunchPulse / Sustained Gaming floor. */
+	/* 4. Interactive FramePulse / LaunchPulse / Sustained Gaming floor. */
 	interactive = pulsecore_framepulse_boost_active() ||
 		      pulsecore_framepulse_launch_active() ||
 		      ((pulsecore_profile() == PC_PROFILE_GAMING ||
 			pulsecore_profile() == PC_PROFILE_ULTRA) &&
-		       busy_pct >= 15U);
+		       smooth_busy >= PGPU_GAME_FLOOR_BUSY);
 	if (interactive) {
 		floor_f = pgpu_interactive_floor(df, cfg.floor_pct, budget);
 		if (floor_f && target < floor_f) {
@@ -228,20 +256,31 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		}
 	}
 
-	/* 4. FrameLock: anti-yo-yo hold prevents mid-frame GPU clock drops. */
+	/*
+	 * 5. FrameLock: anti-yo-yo hold on genuine upward steps or >= up_th
+	 *    demand. Never self-re-arms on deadband holds, so idle GPU settles.
+	 */
 	if (slot && cfg.hold_ms && budget >= 512U) {
 		unsigned long now = jiffies;
 		unsigned long hold_j = msecs_to_jiffies(cfg.hold_ms);
+		unsigned long resolved_target =
+			(target == DEVFREQ_MAX_FREQ && df->max_freq) ?
+			df->max_freq : target;
 
-		if (target >= stat->current_frequency && target > df->min_freq) {
-			slot->held_freq = (target == DEVFREQ_MAX_FREQ &&
-					   df->max_freq) ? df->max_freq : target;
+		if (resolved_target > stat->current_frequency ||
+		    (eff_busy >= up_th && resolved_target > df->min_freq)) {
+			slot->held_freq = resolved_target;
 			slot->hold_until_jiffies = now + hold_j;
-		} else if (slot->held_freq &&
-			   time_before(now, slot->hold_until_jiffies)) {
-			if (target < slot->held_freq)
-				target = slot->held_freq;
+		} else if (slot->held_freq) {
+			if (time_before(now, slot->hold_until_jiffies)) {
+				if (target < slot->held_freq)
+					target = slot->held_freq;
+			} else {
+				slot->held_freq = 0;
+			}
 		}
+	} else if (slot) {
+		slot->held_freq = 0;
 	}
 
 	*freq = target;
