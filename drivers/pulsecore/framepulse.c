@@ -457,7 +457,8 @@ unsigned int pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
 
 		if (vip_uc > uc)
 			uc = vip_uc;
-	} else if (pulsecore_is_audio_thread(p)) {
+	} else if (pulsecore_is_audio_thread(p) ||
+		   (p->comm[0] == 'A' && !strncmp(p->comm, "ANGLE-Worker", 12))) {
 		unsigned int aud_uc = max(READ_ONCE(fg_cass_uclamp),
 					  FP_AUDIO_CASS_MIN);
 

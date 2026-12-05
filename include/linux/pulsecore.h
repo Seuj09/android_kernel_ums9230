@@ -20,7 +20,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"1.3.0"
+#define PULSECORE_VERSION	"1.3.1"
 
 struct task_struct;
 struct power_supply;

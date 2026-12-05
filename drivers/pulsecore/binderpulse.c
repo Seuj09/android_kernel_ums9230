@@ -171,9 +171,19 @@ void pulsecore_binderpulse_on_sync(struct task_struct *caller,
 		pid_t spid = atomic_read(&bp_slots[i].pid);
 
 		if (spid == tpid) {
+			unsigned long old_until = READ_ONCE(bp_slots[i].until_jiffies);
+			u8 prev_vip = READ_ONCE(bp_slots[i].vip);
+
 			WRITE_ONCE(bp_slots[i].until_jiffies, until);
-			/* Update vip accurately so non-VIP refreshes release A75 cleanly. */
-			WRITE_ONCE(bp_slots[i].vip, caller_vip ? 1 : 0);
+			/*
+			 * Preserve an in-flight VIP boost until its window expires
+			 * so an overlapping non-VIP ping cannot strip A75 priority
+			 * mid-frame, while still releasing A75 once expired.
+			 */
+			if (caller_vip)
+				WRITE_ONCE(bp_slots[i].vip, 1);
+			else if (!prev_vip || !time_before(now, old_until))
+				WRITE_ONCE(bp_slots[i].vip, 0);
 			raw_cpu_inc(bp_stat_boosts);
 			if (caller_vip)
 				raw_cpu_inc(bp_stat_vip_boosts);

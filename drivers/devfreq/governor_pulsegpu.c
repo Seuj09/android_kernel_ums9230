@@ -256,7 +256,10 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 				slot->gpu_bound_streak++;
 			if (slot->gpu_bound_streak >= PGPU_BOUND_STREAK)
 				atomic_set(&pgpu_gpu_bound, 1);
-		} else if (smooth_busy < PGPU_BOUND_BUSY_LO) {
+		} else if (smooth_busy < PGPU_BOUND_BUSY_LO ||
+			   (df->max_freq > 0 &&
+			    stat->current_frequency < (df->max_freq * 8UL) / 10UL &&
+			    smooth_busy < PGPU_BOUND_BUSY_HI)) {
 			slot->gpu_bound_streak = 0;
 			atomic_set(&pgpu_gpu_bound, 0);
 		}
