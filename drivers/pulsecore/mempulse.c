@@ -232,7 +232,8 @@ bool pulsecore_mempulse_task_is_protected(struct task_struct *task)
 			prot = true;
 	}
 
-	if (!prot && mp_task_group_in_fg_chain(task))
+	if (!prot && (mp_task_group_in_fg_chain(task) ||
+		      pulsecore_is_audio_thread(task)))
 		prot = true;
 
 	if (prot)
@@ -286,6 +287,7 @@ unsigned int pulsecore_mempulse_swap_cluster(struct task_struct *task,
 		return base_cluster;
 
 	if (pulsecore_binderpulse_is_boosted(task) ||
+	    pulsecore_is_audio_thread(task) ||
 	    mp_task_group_in_fg_chain(task)) {
 		is_fg = true;
 	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||

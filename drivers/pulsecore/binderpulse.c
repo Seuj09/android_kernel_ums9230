@@ -104,7 +104,9 @@ static inline bool bp_caller_is_interactive(struct task_struct *caller,
 	if (caller->policy == SCHED_BATCH || caller->policy == SCHED_IDLE)
 		return false;
 
-	if (pulsecore_is_render_thread(caller) || rt_task(caller)) {
+	if (pulsecore_is_render_thread(caller) ||
+	    pulsecore_is_audio_thread(caller) ||
+	    rt_task(caller)) {
 		*caller_vip_out = true;
 		return true;
 	}
@@ -112,8 +114,14 @@ static inline bool bp_caller_is_interactive(struct task_struct *caller,
 	if (task_nice(caller) >= 5)
 		return false;
 
+	/*
+	 * Bound VIP transitivity strictly to 1 hop: direct VIP/Audio/RT callers
+	 * promote their immediate callee (e.g. App -> SurfaceFlinger/AudioFlinger),
+	 * while 2nd-hop Binder workers receive regular sub-A55 FG boost so
+	 * unrelated system_server threads never virally flood the 2x A75 cluster.
+	 */
 	if (bp_slot_lookup(caller->pid, &slot_vip)) {
-		*caller_vip_out = slot_vip;
+		*caller_vip_out = false;
 		return true;
 	}
 
@@ -164,8 +172,8 @@ void pulsecore_binderpulse_on_sync(struct task_struct *caller,
 
 		if (spid == tpid) {
 			WRITE_ONCE(bp_slots[i].until_jiffies, until);
-			if (caller_vip)
-				WRITE_ONCE(bp_slots[i].vip, 1);
+			/* Update vip accurately so non-VIP refreshes release A75 cleanly. */
+			WRITE_ONCE(bp_slots[i].vip, caller_vip ? 1 : 0);
 			raw_cpu_inc(bp_stat_boosts);
 			if (caller_vip)
 				raw_cpu_inc(bp_stat_vip_boosts);

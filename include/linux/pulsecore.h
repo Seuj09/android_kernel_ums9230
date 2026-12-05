@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * PulseCore - public kernel hook API (v1.2.0 — "LAVD-Sync / FrameFlow")
+ * PulseCore - public kernel hook API (v1.3.0 — "AudioShield / GPU-Sync")
  *
  * Seven coordinated, KMI-safe Android QoL subsystems + PulseGov CPU &
  * PulseGPU devfreq governors, with zero-overhead compile-time stubs:
  *   ThermFlow (+DualTherm SoC+Battery fusion & ThermalPredict),
  *   MemPulse (+CompactGuard, SwapFlow, SlabShield, UID-clean fg_chain),
  *   MemSched (+TruePSI, LAVD-Lite BORE latency-criticality, EEVDF latency,
- *             CASS containment, non-starving CacheAnchor),
+ *             AudioShield preemption immunity, CASS containment, non-starving CacheAnchor),
  *   FramePulse (+USAP LaunchPulse, FrameIdle VSync guard, RenderSprint VIP,
- *               CASS tier separation, PulseKick),
+ *               AudioShield zero-XRUN media/audio classifier, CASS tier separation, PulseKick),
  *   IOFlow (+TruePSI IO congestion, WriteFlow, iowait gate),
- *   BinderPulse (+VIP transitivity), PulseGuard, PulseGov, and PulseGPU
- *   (+FrameSmooth asymmetric EMA).
+ *   BinderPulse (+1-hop bounded VIP), PulseGuard, PulseGov (+FEAS-Lite GPU-Sync),
+ *   and PulseGPU (+FrameSmooth asymmetric EMA & GPU-bound detector).
  */
 #ifndef _LINUX_PULSECORE_H
 #define _LINUX_PULSECORE_H
@@ -20,7 +20,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 
-#define PULSECORE_VERSION	"1.2.0"
+#define PULSECORE_VERSION	"1.3.0"
 
 struct task_struct;
 struct power_supply;
@@ -142,11 +142,13 @@ static inline void pulsecore_pulsegov_kick(unsigned int util_floor) { }
 
 #ifdef CONFIG_DEVFREQ_GOV_PULSEGPU
 int pulsecore_pulsegpu_telemetry(char *buf, size_t size);
+bool pulsecore_pulsegpu_is_gpu_bound(void);
 #else
 static inline int pulsecore_pulsegpu_telemetry(char *buf, size_t size)
 {
 	return 0;
 }
+static inline bool pulsecore_pulsegpu_is_gpu_bound(void) { return false; }
 #endif
 
 /* ---- ThermFlow (power_supply hook + DualTherm battery/SoC headroom) ---- */
@@ -280,6 +282,7 @@ void pulsecore_framepulse_note_vip_cpu(int cpu);
 bool pulsecore_framepulse_boost_active(void);
 bool pulsecore_framepulse_launch_active(void);
 bool pulsecore_is_render_thread(struct task_struct *p);
+bool pulsecore_is_audio_thread(struct task_struct *p);
 unsigned int pulsecore_framepulse_util_floor(void);
 unsigned int pulsecore_framepulse_devfreq_floor_pct(void);
 unsigned int pulsecore_framepulse_idle_latency_cap_us(void);
@@ -296,6 +299,10 @@ static inline void pulsecore_framepulse_note_vip_cpu(int cpu) { }
 static inline bool pulsecore_framepulse_boost_active(void) { return false; }
 static inline bool pulsecore_framepulse_launch_active(void) { return false; }
 static inline bool pulsecore_is_render_thread(struct task_struct *p)
+{
+	return false;
+}
+static inline bool pulsecore_is_audio_thread(struct task_struct *p)
 {
 	return false;
 }

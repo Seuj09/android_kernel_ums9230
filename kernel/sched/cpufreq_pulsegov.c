@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * PulseGov (PulseCore v1.2.0) — Scheduler-driven, closed-loop mobile CPUFreq
+ * PulseGov (PulseCore v1.3.0) — Scheduler-driven, closed-loop mobile CPUFreq
  * governor for big.LITTLE Android kernels (100% GKI 5.4 KMI-safe).
  *
- * Innovations & v1.2.0 Fixes:
+ * Innovations & v1.3.0 Upgrades:
  *  1. PulseLead (Noise-Gated PELT Acceleration Predictor): computes positive
  *     util velocity ONLY on the updating CPU over [1 ms .. 16 ms] windows with
- *     delta >= 16, eliminating 6-core cross-CPU prev_util thrashing & noise.
- *  2. Zero Remote-CPU UAF Risk: caches per-CPU VIP / top-app / BinderPulse
- *     metadata strictly on the local CPU while its rq->lock is held.
- *  3. ClusterMorph (Dual-Cluster Shaping): auto-detects Little vs Big clusters
- *     and applies efficiency curves on Little + responsive headroom & knee
- *     snap-to-max on Big cores.
- *  4. ReflexRamp + GraceDrop: asymmetric up/down rate limits with 0 us bypass
- *     on touch/launch/Binder/VIP, plus active GraceDrop on idle clusters and
- *     fixed limits_changed + sched_clock() domain alignment in PulseKick.
+ *     delta >= 32 (~3.1%), eliminating 6-core cross-CPU thrashing & jitter.
+ *  2. AudioShield Reflex: caches per-CPU audio/media feeder state under local
+ *     rq->lock and grants 0 us ReflexRamp without raising idle floors.
+ *  3. FEAS-Lite GPU-Sync: when PulseGPU signals sustained GPU saturation AND
+ *     the SoC is warming (budget < 920), gently sheds big-cluster margin (-8%,
+ *     floor 10%) and delays knee snap (+6%, cap 85%) so thermal headroom stays
+ *     with Mali-G57 instead of wasting power on CPU stalls.
+ *  4. ClusterMorph + Margin-Aware PulseKick: proactive touch/launch pre-warm
+ *     applies scaled cluster margin so Cortex-A75 actually steps above 768 MHz.
  *  5. Native FrameIdle Coupling: stamps active RenderSprint/Binder VIP CPUs so
  *     cpuidle skips 8 ms deep power-down between 30/60/90 FPS frames.
  */
@@ -31,7 +31,7 @@
 #define PGOV_IOWAIT_MIN		(SCHED_CAPACITY_SCALE / 8)
 #define PGOV_SLOPE_MIN_NS	(1ULL * NSEC_PER_MSEC)
 #define PGOV_SLOPE_WINDOW_NS	(16ULL * NSEC_PER_MSEC)
-#define PGOV_SLOPE_MIN_DELTA	16UL
+#define PGOV_SLOPE_MIN_DELTA	32UL
 #define PGOV_FG_ACTIVE_UTIL	32UL
 #define PGOV_IDLE_DROP_UTIL	32UL
 #define PGOV_MAX_POLICIES	4U
@@ -83,6 +83,7 @@ struct pgov_cpu {
 
 	/* Cached under local rq->lock (safe to read from sibling CPUs). */
 	bool			curr_is_vip;
+	bool			curr_is_audio;
 	bool			curr_is_top;
 	unsigned int		curr_bp_floor;
 
@@ -163,12 +164,14 @@ static inline void pgov_update_local_meta(struct pgov_cpu *pg_cpu)
 			      pulsecore_binderpulse_is_vip(curr);
 
 		pg_cpu->curr_is_vip = is_vip;
+		pg_cpu->curr_is_audio = pulsecore_is_audio_thread(curr);
 		pg_cpu->curr_is_top = is_vip || pgov_task_is_top_app(curr);
 		pg_cpu->curr_bp_floor = pulsecore_binderpulse_util_floor(curr);
 		if (is_vip)
 			pulsecore_framepulse_note_vip_cpu(pg_cpu->cpu);
 	} else {
 		pg_cpu->curr_is_vip = false;
+		pg_cpu->curr_is_audio = false;
 		pg_cpu->curr_is_top = false;
 		pg_cpu->curr_bp_floor = 0;
 	}
@@ -259,7 +262,8 @@ static unsigned long pgov_get_util(struct pgov_cpu *pg_cpu, u64 time,
 		unsigned int bp_floor = pg_cpu->curr_bp_floor;
 		unsigned int pc_floor = max(fp_floor, bp_floor);
 
-		if (fp_floor || bp_floor || pg_cpu->curr_is_vip)
+		if (fp_floor || bp_floor || pg_cpu->curr_is_vip ||
+		    pg_cpu->curr_is_audio)
 			reflex = true;
 
 		/*
@@ -371,7 +375,7 @@ static unsigned int pgov_get_next_freq(struct pgov_policy *pg_policy,
 	unsigned int budget = pgov_budget_scale();
 	int margin;
 	unsigned long knee_util;
-	bool force_update;
+	bool force_update, gpu_bound;
 
 	margin = pg_policy->is_big_cluster ?
 		 READ_ONCE(tun->big_margin) : READ_ONCE(tun->little_margin);
@@ -379,11 +383,25 @@ static unsigned int pgov_get_next_freq(struct pgov_policy *pg_policy,
 	/* Scale headroom margin smoothly when thermally or stability constrained. */
 	if (margin > 10 && budget < 1024U)
 		margin = 10 + (((margin - 10) * (int)budget) >> 10);
+
+	/*
+	 * FEAS-Lite GPU-Sync: when Mali-G57 is pegged (>= 85% busy @ >= 90%
+	 * max OPP) AND the SoC is warming (budget < 920), trim excess big-core
+	 * margin so thermal budget goes to GPU clocks rather than CPU stalls.
+	 */
+	gpu_bound = pg_policy->is_big_cluster &&
+		    budget < 920U &&
+		    pulsecore_pulsegpu_is_gpu_bound();
+	if (gpu_bound && margin > 10)
+		margin = max(margin - 8, 10);
 	margin = clamp(margin, -50, 80);
 
 	/* ClusterMorph big-core knee snap: eliminate slow mid-OPP dwell on A75. */
 	if (pg_policy->is_big_cluster && budget >= 512U) {
 		unsigned int knee = clamp(READ_ONCE(tun->big_knee_pct), 40U, 95U);
+
+		if (gpu_bound)
+			knee = min(knee + 6U, 85U);
 
 		knee_util = (max * knee) / 100UL;
 		if (util >= knee_util && max > knee_util) {
@@ -540,6 +558,7 @@ static void pgov_update_shared(struct update_util_data *hook, u64 time,
 			j_cpu->iowait_boost_pending = false;
 			if (!is_self && idle_cpu(j)) {
 				j_cpu->curr_is_vip = false;
+				j_cpu->curr_is_audio = false;
 				j_cpu->curr_is_top = false;
 				j_cpu->curr_bp_floor = 0;
 				continue;
@@ -627,8 +646,10 @@ void pulsecore_pulsegov_kick(unsigned int util_floor)
 	for (i = 0; i < PGOV_MAX_POLICIES; i++) {
 		struct pgov_policy *pg_policy = rcu_dereference(pgov_active_list[i]);
 		struct cpufreq_policy *policy;
+		struct pgov_tunables *tun;
 		unsigned long flags;
 		unsigned int raw_f, target;
+		int margin;
 
 		if (!pg_policy)
 			continue;
@@ -637,8 +658,17 @@ void pulsecore_pulsegov_kick(unsigned int util_floor)
 			continue;
 
 		policy = pg_policy->policy;
-		raw_f = (unsigned int)div64_u64((u64)policy->cpuinfo.max_freq *
-						(u64)eff_floor, 1024ULL);
+		tun = pg_policy->tunables;
+		margin = pg_policy->is_big_cluster ?
+			 READ_ONCE(tun->big_margin) :
+			 READ_ONCE(tun->little_margin);
+		if (margin > 10 && budget < 1024U)
+			margin = 10 + (((margin - 10) * (int)budget) >> 10);
+		margin = clamp(margin, 0, 80);
+
+		raw_f = (unsigned int)div64_u64((u64)(100 + margin) *
+						(u64)policy->cpuinfo.max_freq *
+						(u64)eff_floor, 102400ULL);
 		raw_f = clamp(raw_f, policy->min, policy->max);
 		target = cpufreq_driver_resolve_freq(policy, raw_f);
 

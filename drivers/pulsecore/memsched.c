@@ -89,6 +89,7 @@ static DEFINE_PER_CPU(unsigned long, ms_stat_little_steers);
 static DEFINE_PER_CPU(unsigned long, ms_stat_eevdf_fast);
 static DEFINE_PER_CPU(unsigned long, ms_stat_eevdf_defer);
 static DEFINE_PER_CPU(unsigned long, ms_stat_anchored);
+static DEFINE_PER_CPU(unsigned long, ms_stat_audio_shielded);
 
 static void ms_apply_tier(int tier)
 {
@@ -272,7 +273,8 @@ EXPORT_SYMBOL_GPL(pulsecore_memsched_io_pressure);
 static inline bool ms_user_task_is_fg(struct task_struct *t)
 {
 	if (pulsecore_binderpulse_is_boosted(t) ||
-	    pulsecore_is_render_thread(t))
+	    pulsecore_is_render_thread(t) ||
+	    pulsecore_is_audio_thread(t))
 		return true;
 	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
 		return false;
@@ -389,6 +391,17 @@ bool pulsecore_memsched_allow_preempt(struct task_struct *wakee,
 	if (ms_user_task_is_fg(wakee) || !ms_user_task_is_fg(curr))
 		return true;
 
+	/*
+	 * AudioShield (v1.3.0): always shield running audio/media decoder
+	 * feeders from background preemption (even at pressure == 0) to
+	 * eliminate ALSA/AGDSP DMA buffer underruns ("trrrttt" buzz).
+	 */
+	if (pulsecore_is_audio_thread(curr)) {
+		raw_cpu_inc(ms_stat_audio_shielded);
+		raw_cpu_inc(ms_stat_shielded);
+		return false;
+	}
+
 	if (ms_pressure_now() >= (int)(PC_FP_ONE / 2)) {
 		raw_cpu_inc(ms_stat_shielded);
 		return false;
@@ -408,6 +421,7 @@ EXPORT_SYMBOL_GPL(pulsecore_memsched_allow_preempt);
 static inline bool ms_task_is_latency_crit(struct task_struct *t)
 {
 	if (pulsecore_is_render_thread(t) ||
+	    pulsecore_is_audio_thread(t) ||
 	    pulsecore_binderpulse_is_boosted(t))
 		return true;
 	if (t->policy == SCHED_BATCH || t->policy == SCHED_IDLE)
@@ -451,7 +465,8 @@ bool pulsecore_memsched_anchor_big(struct task_struct *p, bool dst_idle,
 		return false;
 	if (p->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING))
 		return false;
-	if (pulsecore_guard_is_degraded())
+	if (pulsecore_guard_is_degraded() ||
+	    pulsecore_thermflow_headroom() < 512U)
 		return false;
 
 	if (!pulsecore_is_render_thread(p) &&
@@ -530,7 +545,7 @@ EXPORT_SYMBOL_GPL(pulsecore_memsched_scale_sleep_thresh);
 
 int ms_telemetry_snprint(char *buf, size_t size)
 {
-	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0, anch = 0;
+	unsigned long little = 0, eevdf_f = 0, eevdf_d = 0, anch = 0, aud = 0;
 	int t = atomic_read(&ms_tier);
 	int cpu;
 
@@ -539,15 +554,16 @@ int ms_telemetry_snprint(char *buf, size_t size)
 		eevdf_f += per_cpu(ms_stat_eevdf_fast, cpu);
 		eevdf_d += per_cpu(ms_stat_eevdf_defer, cpu);
 		anch += per_cpu(ms_stat_anchored, cpu);
+		aud += per_cpu(ms_stat_audio_shielded, cpu);
 	}
 
 	return scnprintf(buf, size,
-			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_io_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\nms_anchored=%lu\n",
+			 "ms_enabled=%d\nms_tier=%s\nms_pressure=%d\nms_io_pressure=%d\nms_little_steers=%lu\nms_eevdf_fast=%lu\nms_eevdf_defer=%lu\nms_anchored=%lu\nms_audio_shielded=%lu\n",
 			 atomic_read(&ms_enabled),
 			 (t >= 0 && t < PC_TIER_MAX) ? tier_names[t] : "unknown",
 			 ms_pressure_now(),
 			 pulsecore_memsched_io_pressure(),
-			 little, eevdf_f, eevdf_d, anch);
+			 little, eevdf_f, eevdf_d, anch, aud);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)

@@ -75,6 +75,7 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 		return max_pages;
 
 	if (pulsecore_binderpulse_is_boosted(task) ||
+	    pulsecore_is_audio_thread(task) ||
 	    mp_task_group_in_fg_chain(task)) {
 		is_fg = true;
 	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||
@@ -92,6 +93,7 @@ unsigned long pulsecore_ioflow_adjust_ra(struct task_struct *task,
 	if (is_fg && !pulsecore_guard_is_degraded() &&
 	    (pulsecore_framepulse_boost_active() ||
 	     pulsecore_binderpulse_is_boosted(task) ||
+	     pulsecore_is_audio_thread(task) ||
 	     pulsecore_profile() == PC_PROFILE_GAMING ||
 	     pulsecore_profile() == PC_PROFILE_ULTRA)) {
 		unsigned int pct = READ_ONCE(fg_ra_boost_pct);
@@ -156,7 +158,8 @@ unsigned long pulsecore_ioflow_cap_iowait_boost(struct task_struct *curr,
 	    (curr->flags & (PF_KTHREAD | PF_KSWAPD | PF_MEMALLOC | PF_EXITING)))
 		return boost;
 
-	if (!pulsecore_binderpulse_is_boosted(curr)) {
+	if (!pulsecore_binderpulse_is_boosted(curr) &&
+	    !pulsecore_is_audio_thread(curr)) {
 		if (curr->policy == SCHED_BATCH || curr->policy == SCHED_IDLE ||
 		    task_nice(curr) >= 5) {
 			is_bg = true;
@@ -223,6 +226,7 @@ void pulsecore_ioflow_adjust_dirty_limits(struct task_struct *task,
 		return;
 
 	if (pulsecore_binderpulse_is_boosted(task) ||
+	    pulsecore_is_audio_thread(task) ||
 	    mp_task_group_in_fg_chain(task)) {
 		is_fg = true;
 	} else if (task->policy == SCHED_BATCH || task->policy == SCHED_IDLE ||

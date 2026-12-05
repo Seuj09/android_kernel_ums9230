@@ -34,6 +34,7 @@
 #define FP_VIP_CASS_SMOOTH	576U	/* cleanly > A55 cap (544) */
 #define FP_VIP_CASS_GAMING	608U
 #define FP_VIP_CASS_ULTRA	640U
+#define FP_AUDIO_CASS_MIN	448U	/* sub-A55 cap (544): snappy, zero A75 dogpile */
 
 static atomic_t fp_enabled		= ATOMIC_INIT(1);
 static atomic_t fp_thermal_derate	= ATOMIC_INIT(1);
@@ -270,11 +271,13 @@ bool pulsecore_is_render_thread(struct task_struct *p)
 	switch (c[0]) {
 	case 'R':
 		return !strncmp(c, "RenderThread", 12) ||
+		       !strncmp(c, "RenderEngine", 12) ||
 		       !strncmp(c, "RHIThread", 9);
 	case 's':
 		return !strncmp(c, "surfaceflinger", 14);
 	case 'S':
-		return !strncmp(c, "SurfaceView", 11);
+		return !strncmp(c, "SurfaceView", 11) ||
+		       !strncmp(c, "SDLThread", 9);
 	case 'h':
 		return !strncmp(c, "hwuiTask", 8);
 	case 'U':
@@ -287,6 +290,9 @@ bool pulsecore_is_render_thread(struct task_struct *p)
 		return !strncmp(c, "AudioOut_", 9) ||
 		       !strncmp(c, "AAudio", 6) ||
 		       !strncmp(c, "AudioTrack", 10);
+	case 'F':
+		return !strncmp(c, "FastMixer", 9) ||
+		       !strncmp(c, "FMOD", 4);
 	case 'I':
 		return !strncmp(c, "InputDispatch", 13) ||
 		       !strncmp(c, "InputReader", 11);
@@ -307,6 +313,55 @@ bool pulsecore_is_render_thread(struct task_struct *p)
 	}
 }
 EXPORT_SYMBOL_GPL(pulsecore_is_render_thread);
+
+/*
+ * AudioShield (v1.3.0): O(1) first-byte classifier for hard audio mixers AND
+ * CFS video/media audio feeder threads (ExoPlayer:Playback, MediaCodec_looper,
+ * CodecLooper, NuPlayerDecoder, media.swcodec, FMOD) whose starvation causes
+ * ALSA/AGDSP DMA ring-buffer underruns ("trrrttt" buzz) during heavy video lag.
+ *
+ * CFS media feeders stay below A55 capacity (FP_AUDIO_CASS_MIN = 448 < 544)
+ * while receiving LAVD-Lite preemption immunity, SwapFlow/IOFlow priority, and
+ * PulseGov 0-us reflex — zero Cortex-A75 dogpiling!
+ */
+bool pulsecore_is_audio_thread(struct task_struct *p)
+{
+	const char *c;
+
+	if (!pc_running() || !atomic_read(&fp_enabled) || !p)
+		return false;
+	if (p->flags & (PF_KTHREAD | PF_EXITING))
+		return false;
+
+	c = p->comm;
+	switch (c[0]) {
+	case 'A':
+		return !strncmp(c, "AudioOut_", 9) ||
+		       !strncmp(c, "AAudio", 6) ||
+		       !strncmp(c, "AudioTrack", 10) ||
+		       !strncmp(c, "AudioMix", 8) ||
+		       !strncmp(c, "AudioDecoder", 12);
+	case 'F':
+		return !strncmp(c, "FastMixer", 9) ||
+		       !strncmp(c, "FMOD", 4);
+	case 'E':
+		return !strncmp(c, "ExoPlayer:Playb", 15);
+	case 'M':
+		return !strncmp(c, "MediaCodec_loop", 15) ||
+		       !strncmp(c, "MediaTrack", 10);
+	case 'C':
+		return !strncmp(c, "CodecLooper", 11);
+	case 'N':
+		return !strncmp(c, "NuPlayerDecoder", 15);
+	case 'a':
+		return !strncmp(c, "audioserver", 11);
+	case 'm':
+		return !strncmp(c, "media.swcodec", 13);
+	default:
+		return false;
+	}
+}
+EXPORT_SYMBOL_GPL(pulsecore_is_audio_thread);
 
 bool pulsecore_framepulse_launch_active(void)
 {
@@ -402,6 +457,12 @@ unsigned int pulsecore_framepulse_cass_uclamp_min(struct task_struct *p)
 
 		if (vip_uc > uc)
 			uc = vip_uc;
+	} else if (pulsecore_is_audio_thread(p)) {
+		unsigned int aud_uc = max(READ_ONCE(fg_cass_uclamp),
+					  FP_AUDIO_CASS_MIN);
+
+		if (aud_uc > uc)
+			uc = aud_uc;
 	} else if (likely(p->signal) &&
 		   READ_ONCE(p->signal->oom_score_adj) == 0 &&
 		   task_nice(p) < 5 &&
