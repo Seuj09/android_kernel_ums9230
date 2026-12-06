@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * PulseGPU (PulseCore v1.3.0) — Closed-loop GPU/devfreq governor with:
+ * PulseGPU (PulseCore v1.3.1 — "PulseSync-X") — Closed-loop GPU/devfreq governor:
  *  - FrameSmooth: asymmetric Exponential Moving Average (instant attack on
  *    rising GPU frames, smooth 3/4 decay across inter-frame VSync gaps so
- *    30/60 FPS games don't prematurely downclock without baking on idle).
+ *    30/60/90 FPS games don't prematurely downclock without baking on idle).
  *  - FrameLead: noise-gated GPU load velocity boost (delta >= 4%).
  *  - FrameLock: fixed anti-yo-yo hold (arms strictly on upward transitions or
  *    genuine >= up_th demand, eliminating infinite self-re-arming at 650 MHz).
+ *  - FrameRateSense (PulseSync-X): reads zero-polling DRM VBlank refresh rate
+ *    from FramePulse — tightens GPU upthreshold (-6%) at >= 75 Hz to meet
+ *    11.1 ms 90 Hz deadlines, and releases FrameLock early on static screens.
+ *  - BusPulse (PulseSync-X): cross-domain GPU -> LPDDR4X bandwidth pre-emption.
+ *    Dynamically resolves sprd_ddr_dvfs scene voting (zero link dependency) to
+ *    pre-vote 1333 MHz ("boost") on rising/90Hz GPU bursts and unlock the
+ *    dormant factory-calibrated 1600 MHz LPDDR4X-3200 OPP ("top" / 0xBACD)
+ *    strictly during thermally-safe GPU-bound saturation, unvoting immediately
+ *    on idle, screen-off, or thermal pressure.
  *  - GPU-Sync (FEAS-Lite, v1.3.0): detects sustained GPU-bound saturation
  *    (>= 90% max_freq & smooth_busy >= 85% for >= 2 consecutive polls) and
  *    exports pulsecore_pulsegpu_is_gpu_bound() so PulseGov can shed excess
@@ -26,6 +35,8 @@
 #include <linux/math64.h>
 #include <linux/atomic.h>
 #include <linux/percpu.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/pulsecore.h>
 #include "governor.h"
 
@@ -35,6 +46,18 @@
 #define PGPU_BOUND_BUSY_HI	85U	/* GPU-bound enter threshold (%) */
 #define PGPU_BOUND_BUSY_LO	75U	/* GPU-bound exit hysteresis (%) */
 #define PGPU_BOUND_STREAK	2U	/* consecutive polls to assert GPU-bound */
+#define PGPU_HIGH_HZ_THRESH	75U	/* >= 75 Hz display triggers tighter ramp */
+#define PGPU_HIGH_HZ_UP_DELTA	6U	/* -6% upthreshold at 90 Hz (11.1 ms) */
+#define PGPU_DDR_MIN_GPU_HZ	300000000UL	/* guard: real GPU devfreq only */
+#define PGPU_DDR_SYM_RETRY_MS	2000U	/* wait for vendor_dlkm sprd_ddr_dvfs */
+
+typedef int (*pgpu_ddr_scene_fn)(char *scenario);
+
+enum pgpu_ddr_tier {
+	PGPU_DDR_AUTO = 0,	/* release PulseGPU vote -> hardware auto-DFS */
+	PGPU_DDR_HIGH = 1,	/* "boost" (1333 MHz LPDDR4X pre-emption) */
+	PGPU_DDR_TOP  = 2,	/* "top" (0xBACD = 1600 MHz LPDDR4X-3200) */
+};
 
 struct pgpu_slot {
 	struct devfreq	*df;
@@ -52,18 +75,148 @@ static DEFINE_PER_CPU(unsigned long, pgpu_stat_polls);
 static DEFINE_PER_CPU(unsigned long, pgpu_stat_boosts);
 static DEFINE_PER_CPU(unsigned long, pgpu_stat_leads);
 
+/* BusPulse (PulseSync-X): async cross-domain GPU -> LPDDR4X scene voter. */
+static DEFINE_MUTEX(pgpu_ddr_lock);
+static atomic_t pgpu_ddr_want_tier = ATOMIC_INIT(PGPU_DDR_AUTO);
+static atomic_t pgpu_ddr_cur_tier = ATOMIC_INIT(PGPU_DDR_AUTO);
+static unsigned long pgpu_ddr_votes_hi;
+static unsigned long pgpu_ddr_votes_top;
+static pgpu_ddr_scene_fn pgpu_ddr_req_fn;
+static pgpu_ddr_scene_fn pgpu_ddr_exit_fn;
+static unsigned long pgpu_ddr_last_resolve_j;
+static bool pgpu_ddr_syms_ready;
+
+static void pgpu_ddr_work_fn(struct work_struct *work);
+static DECLARE_WORK(pgpu_ddr_work, pgpu_ddr_work_fn);
+
 /* Optional live sysfs overrides (/sys/module/governor_pulsegpu/parameters/); 0 = follow profile. */
 static unsigned int upthreshold_override;
 static unsigned int downdiff_override;
 static unsigned int slope_gain_override;
 static unsigned int hold_ms_override;
 static unsigned int floor_pct_override;
+static unsigned int buspulse_enable = 1;
 
 module_param(upthreshold_override, uint, 0644);
 module_param(downdiff_override, uint, 0644);
 module_param(slope_gain_override, uint, 0644);
 module_param(hold_ms_override, uint, 0644);
 module_param(floor_pct_override, uint, 0644);
+module_param(buspulse_enable, uint, 0644);
+
+static bool pgpu_ddr_try_resolve_locked(void)
+{
+#ifdef CONFIG_MODULES
+	unsigned long now;
+
+	if (pgpu_ddr_syms_ready)
+		return true;
+
+	now = jiffies;
+	if (pgpu_ddr_last_resolve_j &&
+	    time_before(now, pgpu_ddr_last_resolve_j +
+			msecs_to_jiffies(PGPU_DDR_SYM_RETRY_MS)))
+		return false;
+	pgpu_ddr_last_resolve_j = now;
+
+	pgpu_ddr_req_fn = (pgpu_ddr_scene_fn)__symbol_get("scene_dfs_request");
+	if (!pgpu_ddr_req_fn)
+		return false;
+
+	pgpu_ddr_exit_fn = (pgpu_ddr_scene_fn)__symbol_get("scene_exit");
+	if (!pgpu_ddr_exit_fn) {
+#ifdef CONFIG_MODULE_UNLOAD
+		__symbol_put("scene_dfs_request");
+#endif
+		pgpu_ddr_req_fn = NULL;
+		return false;
+	}
+
+	pgpu_ddr_syms_ready = true;
+	pr_info("BusPulse linked to sprd_ddr_dvfs (1333/1600 MHz LPDDR4X pre-emption active)\n");
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void pgpu_ddr_work_fn(struct work_struct *work)
+{
+	int want, cur, err;
+
+	mutex_lock(&pgpu_ddr_lock);
+	want = atomic_read(&pgpu_ddr_want_tier);
+	cur = atomic_read(&pgpu_ddr_cur_tier);
+
+	if (want == cur) {
+		mutex_unlock(&pgpu_ddr_lock);
+		return;
+	}
+
+	if (!pgpu_ddr_try_resolve_locked()) {
+		mutex_unlock(&pgpu_ddr_lock);
+		return;
+	}
+
+	/*
+	 * Vote-before-unvote transitions prevent momentary DDR drops back to
+	 * 768 MHz during 1333 <-> 1600 MHz switches and keep refcounts exact.
+	 */
+	if (want == PGPU_DDR_TOP) {
+		err = pgpu_ddr_req_fn((char *)"top");
+		if (!err) {
+			if (cur == PGPU_DDR_HIGH)
+				pgpu_ddr_exit_fn((char *)"boost");
+			atomic_set(&pgpu_ddr_cur_tier, PGPU_DDR_TOP);
+			pgpu_ddr_votes_top++;
+		}
+	} else if (want == PGPU_DDR_HIGH) {
+		err = pgpu_ddr_req_fn((char *)"boost");
+		if (!err) {
+			if (cur == PGPU_DDR_TOP)
+				pgpu_ddr_exit_fn((char *)"top");
+			atomic_set(&pgpu_ddr_cur_tier, PGPU_DDR_HIGH);
+			pgpu_ddr_votes_hi++;
+		}
+	} else {
+		if (cur == PGPU_DDR_TOP)
+			pgpu_ddr_exit_fn((char *)"top");
+		else if (cur == PGPU_DDR_HIGH)
+			pgpu_ddr_exit_fn((char *)"boost");
+		atomic_set(&pgpu_ddr_cur_tier, PGPU_DDR_AUTO);
+	}
+	mutex_unlock(&pgpu_ddr_lock);
+}
+
+static void pgpu_ddr_request_tier(int want_tier)
+{
+	if (want_tier != atomic_read(&pgpu_ddr_want_tier) ||
+	    want_tier != atomic_read(&pgpu_ddr_cur_tier)) {
+		atomic_set(&pgpu_ddr_want_tier, want_tier);
+		schedule_work(&pgpu_ddr_work);
+	}
+}
+
+static void pgpu_ddr_release_sync(bool put_syms)
+{
+	atomic_set(&pgpu_ddr_want_tier, PGPU_DDR_AUTO);
+	schedule_work(&pgpu_ddr_work);
+	flush_work(&pgpu_ddr_work);
+
+	if (put_syms) {
+		mutex_lock(&pgpu_ddr_lock);
+		if (pgpu_ddr_syms_ready) {
+#ifdef CONFIG_MODULE_UNLOAD
+			__symbol_put("scene_exit");
+			__symbol_put("scene_dfs_request");
+#endif
+			pgpu_ddr_req_fn = NULL;
+			pgpu_ddr_exit_fn = NULL;
+			pgpu_ddr_syms_ready = false;
+		}
+		mutex_unlock(&pgpu_ddr_lock);
+	}
+}
 
 static struct pgpu_slot *pgpu_find_or_alloc_slot(struct devfreq *df)
 {
@@ -135,8 +288,9 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 	struct pulsecore_gpu_params cfg;
 	struct pgpu_slot *slot;
 	unsigned int busy_pct, smooth_busy, eff_busy, up_th, down_diff, budget;
+	unsigned int disp_hz;
 	unsigned long target, floor_f = 0;
-	bool interactive;
+	bool interactive, vblank_active, display_scanning;
 	int err;
 
 	err = devfreq_update_stats(df);
@@ -176,6 +330,19 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 	}
 
 	/*
+	 * FrameRateSense (PulseSync-X): tighten GPU ramp by 6% when hardware
+	 * DRM VBlank reports >= 75 Hz (11.1 ms 90 Hz frame budget) and thermal
+	 * headroom is healthy; keep stock threshold at 60 Hz for battery/thermals.
+	 */
+	disp_hz = pulsecore_framepulse_display_hz();
+	vblank_active = pulsecore_framepulse_vblank_active();
+	display_scanning = (disp_hz > 0) ? vblank_active : true;
+	if (vblank_active && disp_hz >= PGPU_HIGH_HZ_THRESH && budget >= 512U) {
+		up_th = (up_th > 40U + PGPU_HIGH_HZ_UP_DELTA) ?
+			(up_th - PGPU_HIGH_HZ_UP_DELTA) : 40U;
+	}
+
+	/*
 	 * When Mali resets counters between polls (total_time == 0), hold the
 	 * current frequency (or min_freq if uninitialized) instead of slamming
 	 * DEVFREQ_MAX_FREQ, preventing 40 Hz 384<->650 MHz voltage ping-pong.
@@ -184,6 +351,8 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		if (slot)
 			slot->gpu_bound_streak = 0;
 		atomic_set(&pgpu_gpu_bound, 0);
+		if (df->max_freq >= PGPU_DDR_MIN_GPU_HZ && !display_scanning)
+			pgpu_ddr_request_tier(PGPU_DDR_AUTO);
 		*freq = stat->current_frequency ? stat->current_frequency :
 						  df->min_freq;
 		return 0;
@@ -294,9 +463,11 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 
 	/*
 	 * 5. FrameLock: anti-yo-yo hold on genuine upward steps or >= up_th
-	 *    demand. Never self-re-arms on deadband holds, so idle GPU settles.
+	 *    demand. Never self-re-arms on deadband holds, and releases early
+	 *    on static screens so idle Mali settles cleanly to 384 MHz.
 	 */
-	if (slot && cfg.hold_ms && budget >= 512U) {
+	if (slot && cfg.hold_ms && budget >= 512U &&
+	    (display_scanning || interactive || smooth_busy >= PGPU_GAME_FLOOR_BUSY)) {
 		unsigned long now = jiffies;
 		unsigned long hold_j = msecs_to_jiffies(cfg.hold_ms);
 		unsigned long resolved_target =
@@ -319,6 +490,35 @@ static int devfreq_pulsegpu_func(struct devfreq *df, unsigned long *freq)
 		slot->held_freq = 0;
 	}
 
+	/*
+	 * 6. BusPulse (PulseSync-X): cross-domain GPU -> LPDDR4X bandwidth
+	 *    pre-emption. Eliminates the 768 MHz stall on 90 Hz/GPU bursts and
+	 *    unlocks the dormant 1600 MHz (0xBACD) LPDDR4X-3200 OPP strictly
+	 *    during thermally-safe GPU-bound saturation.
+	 */
+	if (df->max_freq >= PGPU_DDR_MIN_GPU_HZ) {
+		int cur_tier = atomic_read(&pgpu_ddr_cur_tier);
+		int want_tier = PGPU_DDR_AUTO;
+		bool gpu_bound = atomic_read(&pgpu_gpu_bound) != 0;
+
+		if (pulsecore_enabled() && READ_ONCE(buspulse_enable) &&
+		    pulsecore_profile() != PC_PROFILE_BATTERY &&
+		    budget >= 512U && display_scanning) {
+			if ((gpu_bound && budget >= 640U) ||
+			    (cur_tier == PGPU_DDR_TOP && smooth_busy >= 70U &&
+			     budget >= 576U)) {
+				want_tier = PGPU_DDR_TOP;
+			} else if (eff_busy >= 55U ||
+				   (disp_hz >= PGPU_HIGH_HZ_THRESH &&
+				    interactive && eff_busy >= 30U) ||
+				   (cur_tier >= PGPU_DDR_HIGH &&
+				    (smooth_busy >= 30U || interactive))) {
+				want_tier = PGPU_DDR_HIGH;
+			}
+		}
+		pgpu_ddr_request_tier(want_tier);
+	}
+
 	*freq = target;
 	return 0;
 }
@@ -335,12 +535,14 @@ static int devfreq_pulsegpu_handler(struct devfreq *devfreq,
 	case DEVFREQ_GOV_STOP:
 		devfreq_monitor_stop(devfreq);
 		pgpu_release_slot(devfreq);
-		atomic_dec(&pgpu_active_devs);
+		if (atomic_dec_and_test(&pgpu_active_devs))
+			pgpu_ddr_release_sync(false);
 		break;
 	case DEVFREQ_GOV_INTERVAL:
 		devfreq_interval_update(devfreq, (unsigned int *)data);
 		break;
 	case DEVFREQ_GOV_SUSPEND:
+		pgpu_ddr_request_tier(PGPU_DDR_AUTO);
 		devfreq_monitor_suspend(devfreq);
 		break;
 	case DEVFREQ_GOV_RESUME:
@@ -371,10 +573,14 @@ int pulsecore_pulsegpu_telemetry(char *buf, size_t size)
 	}
 
 	return scnprintf(buf, size,
-			 "pgpu_devs=%d\npgpu_gpu_bound=%d\npgpu_polls=%lu\npgpu_boosts=%lu\npgpu_leads=%lu\n",
+			 "pgpu_devs=%d\npgpu_gpu_bound=%d\npgpu_polls=%lu\npgpu_boosts=%lu\npgpu_leads=%lu\npgpu_disp_hz=%u\npgpu_ddr_tier=%d\npgpu_ddr_votes_hi=%lu\npgpu_ddr_votes_top=%lu\n",
 			 atomic_read(&pgpu_active_devs),
 			 pulsecore_pulsegpu_is_gpu_bound() ? 1 : 0,
-			 polls, boosts, leads);
+			 polls, boosts, leads,
+			 pulsecore_framepulse_display_hz(),
+			 atomic_read(&pgpu_ddr_cur_tier),
+			 READ_ONCE(pgpu_ddr_votes_hi),
+			 READ_ONCE(pgpu_ddr_votes_top));
 }
 EXPORT_SYMBOL_GPL(pulsecore_pulsegpu_telemetry);
 
@@ -392,7 +598,10 @@ subsys_initcall(devfreq_pulsegpu_init);
 
 static void __exit devfreq_pulsegpu_exit(void)
 {
-	int ret = devfreq_remove_governor(&devfreq_pulsegpu);
+	int ret;
+
+	pgpu_ddr_release_sync(true);
+	ret = devfreq_remove_governor(&devfreq_pulsegpu);
 
 	if (ret)
 		pr_err("failed to remove pulsegpu governor: %d\n", ret);

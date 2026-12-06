@@ -26,6 +26,7 @@
 
 #include <linux/export.h>
 #include <linux/moduleparam.h>
+#include <linux/pulsecore.h>
 
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -1748,6 +1749,7 @@ bool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 {
 	struct drm_vblank_crtc *vblank = &dev->vblank[pipe];
 	unsigned long irqflags;
+	ktime_t vblank_ts;
 	bool disable_irq;
 
 	if (WARN_ON_ONCE(!dev->num_crtcs))
@@ -1772,6 +1774,7 @@ bool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 	}
 
 	drm_update_vblank_count(dev, pipe, true);
+	vblank_ts = vblank->time;
 
 	spin_unlock(&dev->vblank_time_lock);
 
@@ -1789,6 +1792,9 @@ bool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 	drm_handle_vblank_events(dev, pipe);
 
 	spin_unlock_irqrestore(&dev->event_lock, irqflags);
+
+	if (pipe == 0)
+		pulsecore_framepulse_on_vblank((u64)ktime_to_ns(vblank_ts));
 
 	if (disable_irq)
 		vblank_disable_fn(&vblank->disable_timer);

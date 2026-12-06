@@ -22,6 +22,7 @@
 #include <linux/sched/signal.h>
 #include <linux/cred.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
 #include <linux/atomic.h>
 #include <linux/sysfs.h>
 #include <linux/string.h>
@@ -31,6 +32,9 @@
 
 #define FP_LAUNCH_TOUCH_CORR_MS	600U	/* max touch -> launch correlation */
 #define FP_FRAMEIDLE_WINDOW_MS	35U	/* covers 30/60/90 FPS VSync gaps */
+#define FP_VBLANK_MIN_NS	5000000ULL	/* 200 Hz ceiling */
+#define FP_VBLANK_MAX_NS	25000000ULL	/* 40 Hz floor */
+#define FP_VBLANK_ACTIVE_MS	100U	/* active display scanout window */
 #define FP_VIP_CASS_SMOOTH	576U	/* cleanly > A55 cap (544) */
 #define FP_VIP_CASS_GAMING	608U
 #define FP_VIP_CASS_ULTRA	640U
@@ -57,6 +61,12 @@ static unsigned long fp_launch_until_jiffies;
 static unsigned long fp_last_touch_jiffies;
 static atomic_t fp_has_touched		= ATOMIC_INIT(0);
 static atomic_t fp_launch_pid		= ATOMIC_INIT(0);
+
+/* FrameRateSense: lock-free hardware VBlank refresh-rate telemetry. */
+static u64 fp_last_vblank_ns;
+static unsigned long fp_last_vblank_jiffies;
+static atomic_t fp_has_vblank		= ATOMIC_INIT(0);
+static atomic_t fp_vblank_period_us	= ATOMIC_INIT(0);
 
 static DEFINE_PER_CPU(unsigned long, fp_vip_jiffies);
 static DEFINE_PER_CPU(unsigned long, fp_boost_events);
@@ -249,6 +259,69 @@ void pulsecore_framepulse_note_vip_cpu(int cpu)
 	WRITE_ONCE(per_cpu(fp_vip_jiffies, cpu), now);
 }
 EXPORT_SYMBOL_GPL(pulsecore_framepulse_note_vip_cpu);
+
+/*
+ * FrameRateSense (PulseSync-X): zero-polling hardware VBlank telemetry called
+ * from drm_handle_vblank() on primary CRTC (pipe 0). Tracks live display
+ * refresh rate (e.g. 60 Hz vs 90 Hz) and active scanout state lock-freely.
+ */
+void pulsecore_framepulse_on_vblank(u64 ts_ns)
+{
+	u64 prev;
+
+	if (!pc_running() || !atomic_read(&fp_enabled) || !ts_ns)
+		return;
+
+	prev = READ_ONCE(fp_last_vblank_ns);
+	WRITE_ONCE(fp_last_vblank_ns, ts_ns);
+	WRITE_ONCE(fp_last_vblank_jiffies, jiffies);
+
+	if (prev && ts_ns > prev) {
+		u64 dt_ns = ts_ns - prev;
+
+		if (dt_ns >= FP_VBLANK_MIN_NS && dt_ns <= FP_VBLANK_MAX_NS) {
+			unsigned int dt_us = (unsigned int)div_u64(dt_ns, 1000U);
+			unsigned int old_us =
+				(unsigned int)atomic_read(&fp_vblank_period_us);
+			unsigned int new_us = old_us ?
+				((old_us * 3U + dt_us) >> 2) : dt_us;
+
+			atomic_set(&fp_vblank_period_us, (int)new_us);
+		}
+	}
+
+	if (!atomic_read(&fp_has_vblank))
+		atomic_set_release(&fp_has_vblank, 1);
+}
+EXPORT_SYMBOL_GPL(pulsecore_framepulse_on_vblank);
+
+bool pulsecore_framepulse_vblank_active(void)
+{
+	if (!pc_running() || !atomic_read(&fp_enabled))
+		return false;
+	if (!atomic_read_acquire(&fp_has_vblank))
+		return false;
+	return time_before(jiffies,
+			   READ_ONCE(fp_last_vblank_jiffies) +
+			   msecs_to_jiffies(FP_VBLANK_ACTIVE_MS));
+}
+EXPORT_SYMBOL_GPL(pulsecore_framepulse_vblank_active);
+
+unsigned int pulsecore_framepulse_display_hz(void)
+{
+	unsigned int us;
+
+	if (!pc_running() || !atomic_read(&fp_enabled))
+		return 0;
+	if (!atomic_read_acquire(&fp_has_vblank))
+		return 0;
+
+	us = (unsigned int)atomic_read(&fp_vblank_period_us);
+	if (us < 4000U)
+		return 0;
+	return (1000000U + (us >> 1)) / us;
+}
+EXPORT_SYMBOL_GPL(pulsecore_framepulse_display_hz);
 
 /*
  * RenderSprint (v1.2.0): zero-daemon, O(1) first-byte identification of
@@ -524,9 +597,22 @@ unsigned int pulsecore_framepulse_idle_latency_cap_us(void)
 	if ((prof == PC_PROFILE_SMOOTH || prof == PC_PROFILE_GAMING ||
 	     prof == PC_PROFILE_ULTRA) && min(headroom, gscale) >= 512U) {
 		unsigned long vip_j = raw_cpu_read(fp_vip_jiffies);
+		unsigned int win_ms = FP_FRAMEIDLE_WINDOW_MS;
+
+		if (atomic_read_acquire(&fp_has_vblank)) {
+			unsigned int p_us;
+
+			/* Static screen: let VIP big cores deep-sleep immediately. */
+			if (!pulsecore_framepulse_vblank_active())
+				return 0;
+			p_us = (unsigned int)atomic_read(&fp_vblank_period_us);
+			if (p_us >= 4000U)
+				win_ms = clamp((p_us * 2U) / 1000U + 2U,
+					       20U, FP_FRAMEIDLE_WINDOW_MS);
+		}
 
 		if (vip_j && time_before(jiffies,
-					 vip_j + msecs_to_jiffies(FP_FRAMEIDLE_WINDOW_MS))) {
+					 vip_j + msecs_to_jiffies(win_ms))) {
 			raw_cpu_inc(fp_frameidle_hits);
 			return cap;
 		}
@@ -548,13 +634,15 @@ int fp_telemetry_snprint(char *buf, size_t size)
 	}
 
 	return scnprintf(buf, size,
-			 "fp_enabled=%d\nfp_active=%d\nfp_launch_active=%d\nfp_boosts=%lu\nfp_launches=%lu\nfp_frameidle_hits=%lu\nfp_eff_util=%u\nfp_eff_devfreq=%u\n",
+			 "fp_enabled=%d\nfp_active=%d\nfp_launch_active=%d\nfp_boosts=%lu\nfp_launches=%lu\nfp_frameidle_hits=%lu\nfp_eff_util=%u\nfp_eff_devfreq=%u\nfp_disp_hz=%u\nfp_vblank_active=%d\n",
 			 atomic_read(&fp_enabled),
 			 pulsecore_framepulse_boost_active() ? 1 : 0,
 			 pulsecore_framepulse_launch_active() ? 1 : 0,
 			 boosts, launches, fidle,
 			 fp_apply_derate(READ_ONCE(util_clamp_min)),
-			 fp_apply_derate(READ_ONCE(devfreq_floor_pct)));
+			 fp_apply_derate(READ_ONCE(devfreq_floor_pct)),
+			 pulsecore_framepulse_display_hz(),
+			 pulsecore_framepulse_vblank_active() ? 1 : 0);
 }
 
 static ssize_t enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)

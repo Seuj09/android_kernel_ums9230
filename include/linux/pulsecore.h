@@ -270,7 +270,7 @@ static inline bool pulsecore_memsched_anchor_big(struct task_struct *p,
 }
 #endif
 
-/* ---- FramePulse + USAP LaunchPulse + RenderSprint + FrameIdle ---- */
+/* ---- FramePulse + USAP LaunchPulse + RenderSprint + FrameIdle + FrameRateSense ---- */
 #ifdef CONFIG_PULSECORE_FRAMEPULSE
 void pulsecore_framepulse_input_event(unsigned int type, unsigned int code,
 				      int value);
@@ -279,6 +279,9 @@ void pulsecore_framepulse_on_fork(struct task_struct *parent,
 void pulsecore_framepulse_on_fg_promote(struct task_struct *task,
 					short prev_adj);
 void pulsecore_framepulse_note_vip_cpu(int cpu);
+void pulsecore_framepulse_on_vblank(u64 ts_ns);
+unsigned int pulsecore_framepulse_display_hz(void);
+bool pulsecore_framepulse_vblank_active(void);
 bool pulsecore_framepulse_boost_active(void);
 bool pulsecore_framepulse_launch_active(void);
 bool pulsecore_is_render_thread(struct task_struct *p);
@@ -296,6 +299,9 @@ static inline void pulsecore_framepulse_on_fork(struct task_struct *parent,
 static inline void pulsecore_framepulse_on_fg_promote(struct task_struct *task,
 						      short prev_adj) { }
 static inline void pulsecore_framepulse_note_vip_cpu(int cpu) { }
+static inline void pulsecore_framepulse_on_vblank(u64 ts_ns) { }
+static inline unsigned int pulsecore_framepulse_display_hz(void) { return 0; }
+static inline bool pulsecore_framepulse_vblank_active(void) { return false; }
 static inline bool pulsecore_framepulse_boost_active(void) { return false; }
 static inline bool pulsecore_framepulse_launch_active(void) { return false; }
 static inline bool pulsecore_is_render_thread(struct task_struct *p)

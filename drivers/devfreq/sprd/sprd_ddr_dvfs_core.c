@@ -86,6 +86,7 @@ struct dvfs_data {
 	struct mutex sync_mutex;
 	unsigned int freq_num;
 	unsigned int *freq_table;
+	unsigned long *devfreq_freq_table;
 	struct freq_para *paras;
 	unsigned int force_freq;
 	unsigned int request_freq;
@@ -718,7 +719,7 @@ static void dvfs_exit(struct device *dev)
 static void set_profile(struct devfreq_dev_profile *profile)
 {
 	profile->polling_ms = 0;
-	profile->freq_table = (unsigned long *)g_dvfs_data->freq_table;
+	profile->freq_table = g_dvfs_data->devfreq_freq_table;
 	profile->max_state = g_dvfs_data->freq_num;
 	profile->target = dvfs_freq_target;
 	profile->get_dev_status = dvfs_get_dev_status;
@@ -756,6 +757,7 @@ static int dvfs_smsg_thread(void *value)
 			dev_err(dev, "failed to get frequence index: %d\n", i);
 			return 0;
 		}
+		data->devfreq_freq_table[i] = data->freq_table[i];
 
 		data->mask_freq_table[i] = 0;
 
@@ -886,6 +888,10 @@ int dvfs_core_init(struct platform_device *pdev)
 	g_dvfs_data->mask_freq_table = (unsigned int *)p;
 	p += sizeof(unsigned int)*freq_num;
 	g_dvfs_data->paras = (struct freq_para *)p;
+	g_dvfs_data->devfreq_freq_table =
+		devm_kcalloc(dev, freq_num, sizeof(unsigned long), GFP_KERNEL);
+	if (!g_dvfs_data->devfreq_freq_table)
+		return -ENOMEM;
 
 	g_dvfs_data->dev = dev;
 	g_dvfs_data->freq_num = freq_num;
